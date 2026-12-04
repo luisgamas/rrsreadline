@@ -67,6 +67,7 @@ pub enum MatchingMode {
     #[default]
     Prefix,
     Contains,
+    Fuzzy,
 }
 
 impl MatchingMode {
@@ -74,6 +75,7 @@ impl MatchingMode {
         match self {
             Self::Prefix => "prefix",
             Self::Contains => "contains",
+            Self::Fuzzy => "fuzzy",
         }
     }
 }
@@ -123,7 +125,7 @@ impl Config {
         if let Some(value) = take(
             &mut table,
             "matching",
-            "\"prefix\" or \"contains\"",
+            "\"prefix\", \"contains\" or \"fuzzy\"",
             &mut warnings,
         ) {
             config.matching = value;
@@ -427,7 +429,7 @@ mod tests {
     #[test]
     fn invalid_values_fall_back_individually() {
         let (config, warnings) = Config::from_toml_str(
-            "matching = \"fuzzy\"\nmax_suggestions = -1\ncase_sensitive = \"yes\"\nhistory_file = 3\n",
+            "matching = \"regex\"\nmax_suggestions = -1\ncase_sensitive = \"yes\"\nhistory_file = 3\n",
         );
         assert_eq!(config, Config::default());
         assert_eq!(warnings.len(), 4, "{warnings:?}");
@@ -590,5 +592,13 @@ mod tests {
         assert_eq!(Shell::parse("bash"), Some(Shell::Bash));
         assert_eq!(Shell::parse("fish"), None);
         assert_eq!(Shell::Bash.history_format(), HistoryFormat::Bash);
+    }
+
+    #[test]
+    fn parses_fuzzy_matching() {
+        let (config, warnings) = Config::from_toml_str("matching = \"fuzzy\"\n");
+        assert_eq!(config.matching, MatchingMode::Fuzzy);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(MatchingMode::Fuzzy.name(), "fuzzy");
     }
 }
