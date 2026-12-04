@@ -309,6 +309,39 @@ requieren `zsh` en el `PATH`; las de Bash se omiten si el `bash` del `PATH` es
 anterior a 4.4, así que en macOS pon un Bash de Homebrew primero en el `PATH`.
 El arnés compartido está en `tests/common/mod.rs`.
 
+### Probarlo / Comparativa antes y después
+
+`scripts/try.sh` compila el checkout actual y abre tu shell con él dentro de un
+entorno temporal que se borra al salir. Tu archivo de arranque se carga sin su
+bloque de rrsreadline (así conservas tu prompt y tus plugins), el historial es
+una copia de tu archivo de historial, y nunca se modifican el binario
+instalado, tus archivos de arranque ni tu historial real:
+
+```sh
+scripts/try.sh                          # este checkout, en Zsh
+scripts/try.sh --version v0.1.6         # una release, para comparar en otra ventana
+scripts/try.sh --shell bash --history demo
+scripts/try.sh --command 'rrsreadline doctor'   # no interactivo
+```
+
+Las releases se descargan para tu sistema, se verifican con los checksums
+SHA-256 de la release y se guardan en `~/.cache/rrsreadline-try/`. `--install`
+copia la compilación sobre `~/.local/bin/rrsreadline` tras hacer una copia de
+seguridad del binario actual, y `--restore` recupera la copia más reciente;
+ambos piden confirmación y nunca editan archivos de arranque. Consulta
+`scripts/try.sh --help`.
+
+`scripts/showcase.sh` compara v0.1.6 (o `--before RUTA`) con este checkout (o
+`--after RUTA`): cada escenario de `examples/showcase/scenarios.rs` se ejecuta
+con los dos binarios en una shell real dentro de un pseudo-terminal, y las
+pantallas se escriben lado a lado en `target/showcase/index.html`
+(autocontenido, en español), con un resumen en `report.md`. Cada escenario
+comprueba que la pantalla "después" muestra la mejora y la de "antes" no. Usa
+`--open` para abrir el informe, `--only ID` para ejecutar solo algunos
+escenarios y `--list` para listarlos. Los escenarios de Bash necesitan Bash
+4.4+ (en macOS se usa automáticamente el Bash de Homebrew). Para añadir un
+escenario, sigue el comentario al principio de `scenarios.rs`.
+
 GitHub Actions ejecuta estas comprobaciones en Ubuntu y macOS (con Bash de
 Homebrew), además de una verificación de la MSRV, `cargo-deny` (avisos de
 seguridad, licencias, prohibiciones y orígenes) y una compilación de cada

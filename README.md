@@ -300,6 +300,37 @@ are skipped when the `bash` on `PATH` is older than 4.4, so put a Homebrew
 Bash first on `PATH` on macOS. The shared harness lives in
 `tests/common/mod.rs`.
 
+### Try it / Before-after showcase
+
+`scripts/try.sh` builds the current checkout and starts your shell with it in
+a temporary sandbox that is deleted on exit. Your startup file is loaded
+without its rrsreadline block (so your prompt and plugins stay), history comes
+from a copy of your history file, and the installed binary, your startup files
+and your real history are never modified:
+
+```sh
+scripts/try.sh                          # this checkout, in Zsh
+scripts/try.sh --version v0.1.6         # a release, to compare in another window
+scripts/try.sh --shell bash --history demo
+scripts/try.sh --command 'rrsreadline doctor'   # non-interactive
+```
+
+Releases are downloaded for the host, checked against the release's SHA-256
+checksums and cached in `~/.cache/rrsreadline-try/`. `--install` copies the
+build over `~/.local/bin/rrsreadline` after backing up the current binary, and
+`--restore` puts the latest backup back; both ask for confirmation and never
+edit startup files. See `scripts/try.sh --help`.
+
+`scripts/showcase.sh` compares v0.1.6 (or `--before PATH`) with this checkout
+(or `--after PATH`): every scenario in `examples/showcase/scenarios.rs` runs in
+a real shell inside a pseudo-terminal with both binaries, and the screens are
+written side by side to `target/showcase/index.html` (self-contained, in
+Spanish), with a summary in `report.md`. Each scenario checks that the "after"
+screen shows the improvement and the "before" screen does not. Use `--open` to
+open the report, `--only ID` to run some scenarios and `--list` to list them.
+Bash scenarios need Bash 4.4+ (Homebrew Bash is found automatically on macOS).
+To add a scenario, follow the comment at the top of `scenarios.rs`.
+
 GitHub Actions runs these checks on Ubuntu and macOS (with Homebrew Bash),
 plus an MSRV check, `cargo-deny` (advisories, licenses, bans and sources) and
 a build of every release target. Pushing a `v*` tag runs the tests, builds the
