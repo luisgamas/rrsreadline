@@ -112,18 +112,35 @@ sin cambiar el buffer. Tab conserva el completado nativo de comandos, rutas y
 archivos de Zsh. Enter acepta la línea seleccionada.
 
 La configuración opcional se lee desde
-`~/.config/rrsreadline/config.toml` (para Zsh y Bash):
+`$XDG_CONFIG_HOME/rrsreadline/config.toml`, o desde
+`~/.config/rrsreadline/config.toml` si `XDG_CONFIG_HOME` no está definida
+(para Zsh y Bash). Todas las claves son opcionales:
 
 ```toml
-matching = "prefix"
+matching = "prefix"        # o "contains"
 max_suggestions = 10
 case_sensitive = false
-history_file = "~/.zsh_history"
+# history_file = "~/.zsh_history"
 ```
 
 El valor predeterminado es de 10 sugerencias. Cambia `max_suggestions` para
 modificar el límite. Después de cambiarlo, vuelve a evaluar `rrsreadline init
-bash` en Bash.
+bash` en Bash. Un valor inválido vuelve a su valor predeterminado en lugar de
+descartar todo el archivo.
+
+El archivo de historial se elige en este orden: `history_file` del archivo de
+configuración si está definido, después el archivo que la integración del
+shell pasa con `--history-file` (el `$HISTFILE` del shell) y por último
+`~/.zsh_history` o `~/.bash_history`. Deja `history_file` sin definir salvo que
+necesites ignorar `$HISTFILE`. Los comandos multilínea nunca se sugieren.
+
+Ejecuta `rrsreadline doctor` para revisar el archivo de configuración (incluidas
+las advertencias sobre claves desconocidas o valores inválidos), la
+configuración efectiva, el historial en uso y el locale:
+
+```sh
+rrsreadline doctor --shell zsh --history-file "$HISTFILE"
+```
 
 ## Bash
 

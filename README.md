@@ -109,17 +109,34 @@ without changing the buffer. Tab keeps Zsh's native command, path, and file
 completion. Enter accepts the currently selected line.
 
 Optional configuration is read from
-`~/.config/rrsreadline/config.toml` (for both Zsh and Bash):
+`$XDG_CONFIG_HOME/rrsreadline/config.toml`, or
+`~/.config/rrsreadline/config.toml` when `XDG_CONFIG_HOME` is unset (for both
+Zsh and Bash). Every key is optional:
 
 ```toml
-matching = "prefix"
+matching = "prefix"        # or "contains"
 max_suggestions = 10
 case_sensitive = false
-history_file = "~/.zsh_history"
+# history_file = "~/.zsh_history"
 ```
 
 The default is 10 suggestions. Set `max_suggestions` to change the limit.
 After changing this value, re-evaluate `rrsreadline init bash` in Bash.
+An invalid value falls back to its default instead of discarding the file.
+
+The history file is chosen in this order: `history_file` from the
+configuration file if set, then the file passed by the shell integration with
+`--history-file` (the shell's `$HISTFILE`), then `~/.zsh_history` or
+`~/.bash_history`. Leave `history_file` unset unless you need to override
+`$HISTFILE`. Multi-line commands are never suggested.
+
+Run `rrsreadline doctor` to check the configuration file (including warnings
+about unknown keys or invalid values), the effective settings, the history file
+in use and the locale:
+
+```sh
+rrsreadline doctor --shell zsh --history-file "$HISTFILE"
+```
 
 ## Bash
 
