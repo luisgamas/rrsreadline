@@ -224,6 +224,7 @@ impl ShellOptions {
                     0,
                 ),
                 closed: false,
+                query_tail: Vec::new(),
             },
             ForkptyResult::Child => {
                 // SAFETY: `home_c` is a valid NUL-terminated path that
@@ -276,6 +277,9 @@ pub struct ShellSession {
     /// Terminal emulator fed with every byte since spawn; never cleared.
     terminal: vt100::Parser,
     closed: bool,
+    /// The last bytes of the previous read, so a terminal query split
+    /// across two reads is still answered.
+    query_tail: Vec<u8>,
 }
 
 impl ShellSession {
@@ -468,8 +472,59 @@ impl ShellSession {
             Ok(size) => {
                 self.output.extend_from_slice(&buffer[..size]);
                 self.terminal.process(&buffer[..size]);
+                self.answer_terminal_queries(&buffer[..size]);
                 true
             }
+        }
+    }
+}
+
+/// Queries a real terminal answers, as `(request, reply kind)`.
+const TERMINAL_QUERIES: &[(&[u8], TerminalQuery)] = &[
+    (b"\x1b[c", TerminalQuery::DeviceAttributes),
+    (b"\x1b[0c", TerminalQuery::DeviceAttributes),
+    (b"\x1b[6n", TerminalQuery::CursorPosition),
+];
+
+#[derive(Clone, Copy)]
+enum TerminalQuery {
+    DeviceAttributes,
+    CursorPosition,
+}
+
+impl ShellSession {
+    /// Answers the primary device attributes (DA1) and cursor position (CPR)
+    /// queries found in `chunk`, like a real terminal. Fish 4 sends them at
+    /// startup and waits for the DA1 reply before showing its first prompt.
+    /// Other queries are left unanswered, as by a terminal that does not
+    /// support them.
+    fn answer_terminal_queries(&mut self, chunk: &[u8]) {
+        let mut scan = std::mem::take(&mut self.query_tail);
+        let tail_len = scan.len();
+        scan.extend_from_slice(chunk);
+        let mut replies = Vec::new();
+        for start in 0..scan.len() {
+            for (request, kind) in TERMINAL_QUERIES {
+                // Queries that ended inside the tail were answered already.
+                if scan[start..].starts_with(request) && start + request.len() > tail_len {
+                    match kind {
+                        TerminalQuery::DeviceAttributes => {
+                            replies.extend_from_slice(b"\x1b[?62;22c");
+                        }
+                        TerminalQuery::CursorPosition => {
+                            let (row, col) = self.cursor();
+                            replies.extend_from_slice(
+                                format!("\x1b[{};{}R", row + 1, col + 1).as_bytes(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let keep = scan.len().min(3);
+        self.query_tail = scan[scan.len() - keep..].to_vec();
+        if !replies.is_empty() && !self.closed {
+            self.send(&replies);
         }
     }
 }
