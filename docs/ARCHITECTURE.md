@@ -3,7 +3,7 @@
 rRsReadLine se divide en tres piezas:
 
 1. Un **núcleo** en Rust independiente del shell (`src/config.rs`,
-   `src/history.rs`, `src/matching.rs`).
+   `src/history.rs`, `src/matching.rs`, `src/display.rs`).
 2. Un **binario** (`src/bin/rrsreadline.rs`) con un contrato de línea de
    comandos sencillo: `init`, `suggest` y `doctor`.
 3. **Adaptadores** por shell (`src/shell/zsh.rs`, `src/shell/bash.rs`) que
@@ -26,12 +26,14 @@ la navegación, la selección, el renderizado y las teclas, y llama a
   clave. Los problemas (sintaxis con su ubicación, tipos incorrectos, claves
   desconocidas, `history_file` vacío) se devuelven como advertencias legibles
   que muestra `rrsreadline doctor`.
-- Claves: `matching` (`prefix` o `contains`), `max_suggestions` (10 por
-  defecto), `case_sensitive` (falso por defecto) e `history_file`.
+- Claves: `matching` (`prefix`, `contains` o `fuzzy`), `max_suggestions` (10
+  por defecto), `case_sensitive` (falso por defecto) e `history_file`.
 - Resuelve el archivo de historial con esta precedencia: `history_file`
   explícito en la configuración, después `--history-file` (el `$HISTFILE` del
-  shell) y por último el valor predeterminado del shell (`~/.zsh_history` o
-  `~/.bash_history`). Se expande un `~` inicial.
+  shell) y por último el valor predeterminado del shell: `~/.zsh_history`,
+  `~/.bash_history` o, para Fish, `$XDG_DATA_HOME/fish/fish_history` (si
+  `XDG_DATA_HOME` no está definido o es relativo,
+  `~/.local/share/fish/fish_history`). Se expande un `~` inicial.
 
 ### Historial (`src/history.rs`)
 
@@ -39,38 +41,106 @@ El historial se lee como bytes y se decodifica entrada por entrada según un
 `HistoryFormat` explícito, así que una línea con UTF-8 inválido no impide usar
 el resto del archivo.
 
-- **Zsh**: primero deshace el *metafy* (el byte Meta `0x83` indica que el
-  siguiente byte está combinado con `0x20` mediante XOR). Después une los
-  comandos multilínea, que Zsh guarda con una barra invertida al final de cada
-  línea salvo la última, en una sola entrada con `\n`, como hace
-  `readhistline`. Acepta líneas `: <inicio>:<duración>;comando`
+- **Zsh**: como `readhistline`, separa las líneas en cada byte `\n` del
+  archivo y deshace el *metafy* de cada línea (el byte Meta `0x83` indica que
+  el siguiente byte está combinado con `0x20` mediante XOR; un Meta suelto al
+  final de una línea se descarta). Después une los comandos multilínea, que
+  Zsh guarda con una barra invertida al final de cada línea salvo la última,
+  en una sola entrada con `\n`. Acepta líneas `: <inicio>:<duración>;comando`
   (`EXTENDED_HISTORY`) y líneas simples.
 - **Bash**: una entrada por línea; omite las marcas de tiempo de
   `HISTTIMEFORMAT` (`#` seguido solo de dígitos).
+- **Fish**: registros con formato parecido a YAML: `- cmd: <comando>` seguido
+  de campos sangrados (`  when: <marca>`, `  paths:` y su lista). Solo las
+  líneas `- cmd:` inician un registro (el espacio tras los dos puntos es
+  opcional, como en el lector de Fish); el resto de líneas, incluidas las mal
+  formadas, se ignoran. En el comando, `\n` es un salto de línea y `\\` una
+  barra invertida; cualquier otra barra invertida se conserva.
 - Las entradas que siguen sin ser UTF-8 válido se omiten y se cuentan (no se
   muestran con U+FFFD); las vacías se descartan.
+
+Hay dos lectores con las mismas reglas. `History::parse`/`load_file` leen el
+archivo completo, de la entrada más antigua a la más reciente; es la
+implementación de referencia y la usa `doctor`. `scan_file_newest_first`
+lee el archivo **hacia atrás** en bloques (64 KiB, duplicando hasta 4 MiB) y
+entrega las entradas de la más reciente a la más antigua a una función que
+puede pedir parar, así que `suggest` deja de leer en cuanto tiene suficientes
+sugerencias. Las entradas de una sola línea sin bytes Meta se entregan sin
+copiarlas. Las líneas de continuación de Zsh se reconocen mirando solo el
+final de la línea anterior: una racha de bytes Meta siempre empieza en un
+límite de par (cualquier otro byte, incluido `\n`, cierra un par), así que su
+paridad indica cómo se decodifican los bytes siguientes. Las pruebas comparan
+ambos lectores sobre miles de historiales aleatorios y con bloques de 1, 2, 3,
+5, 8 y 64 bytes.
 
 El núcleo solo **lee** el historial; nunca lo modifica. El shell sigue siendo
 el dueño de su archivo de historial.
 
 ### Coincidencias (`src/matching.rs`)
 
-`Matcher` recorre el historial de la entrada más reciente a la más antigua y
-devuelve las que empiezan por la consulta (`prefix`) o la contienen
-(`contains`), con o sin distinguir mayúsculas. Elimina duplicados, aplica
-`max_suggestions` después de deduplicar y nunca devuelve una entrada igual a
-la consulta (aceptarla no cambiaría nada).
+`Matcher::collector` recibe las entradas de la más reciente a la más antigua.
+En todos los modos elimina duplicados, aplica `max_suggestions` después de
+deduplicar, nunca devuelve una entrada igual a la consulta (aceptarla no
+cambiaría nada) y respeta `case_sensitive`. Un filtro opcional descarta
+entradas que el formato de salida no puede representar antes de contarlas.
+
+- **`prefix` y `contains`**: devuelven, de la más reciente a la más antigua,
+  las entradas que empiezan por la consulta o la contienen. El recolector se
+  llena con `max_suggestions` coincidencias distintas y pide parar, así que
+  solo se lee el final del historial. Sin distinguir mayúsculas, el resultado
+  es el de comparar con `to_lowercase()`, pero con una consulta ASCII se
+  compara byte a byte sin reservar memoria: solo los caracteres ASCII, U+0130
+  (`İ`) y U+212A (signo Kelvin) tienen minúsculas con caracteres ASCII (una
+  prueba recorre todo Unicode para comprobarlo), y solo esos dos casos usan
+  la ruta lenta.
+- **`fuzzy`**: los caracteres de la consulta (espacios incluidos) deben
+  aparecer en orden en la entrada. Una programación dinámica
+  (`O(longitud × consulta)`, al estilo de fzf) busca la mejor alineación:
+  16 puntos por carácter, +12 al inicio del comando, +10 tras un espacio, +8
+  tras puntuación ASCII (`/`, `-`, `.`, ...), +6 en un cambio camelCase o
+  letra-dígito y +6 por cada carácter consecutivo; cada hueco entre dos
+  coincidencias resta 3 por el primer carácter saltado y 1 por cada uno más
+  (lo anterior a la primera coincidencia y lo posterior a la última no
+  penaliza). La puntuación final es esa calidad menos `3 × ⌊log2(rango + 1)⌋`,
+  donde el rango es el número de coincidencias distintas más recientes; los
+  empates favorecen la más reciente. Sin distinguir mayúsculas, cada carácter
+  se compara por el primer carácter de su minúscula. Este modo tiene que ver
+  todo el historial, pero evita casi todo el trabajo: un filtro de
+  subsecuencia byte a byte descarta la mayoría de entradas, los duplicados se
+  detectan con un conjunto de cadenas contiguas en un solo búfer, y en cuanto
+  hay `max_suggestions` candidatas se omite la programación dinámica de toda
+  entrada cuya puntuación máxima posible (según la longitud de la consulta)
+  menos su penalización por antigüedad no supere a la peor candidata. Una
+  prueba compara el resultado con una clasificación de referencia sin podas.
+
+### Visualización (`src/display.rs`)
+
+`display::render(comando, N, utf8)` devuelve una sola línea apta para la
+terminal: un salto de línea se convierte en ` ↵ ` (` \n ` si el locale no es
+UTF-8), un tabulador en un espacio y cualquier otro carácter de control (C0,
+DEL y C1) en `?`. Después la recorta a `N` columnas con anchos reales
+(crate `unicode-width`: los caracteres anchos o de ancho completo de Asia
+oriental ocupan 2 columnas; las marcas combinantes y otros caracteres de
+ancho cero, 0; los de ancho ambiguo, 1) y, si recorta, termina en `…` (`...`
+fuera de UTF-8; si `N` es menor que 3, tantos puntos como quepan). Nunca parte
+un carácter ancho y mantiene las marcas combinantes con su carácter base. Como
+las terminales no coinciden con algunas secuencias (emoji unidos con U+200D,
+un carácter seguido del selector de variación U+FE0F), se considera que el
+texto cabe solo si caben tanto la suma por carácter como el ancho de la
+cadena por secuencias: el resultado nunca excede `N` con ninguna de las dos
+medidas.
 
 ## Contrato de línea de comandos
 
 ```sh
 rrsreadline init <zsh|bash>
-rrsreadline suggest [--shell zsh|bash] [--history-file PATH] [--] <consulta...>
-rrsreadline doctor [--shell zsh|bash] [--history-file PATH]
+rrsreadline suggest [--shell zsh|bash|fish] [--history-file PATH] [--null] [--display-width N] [--] <consulta...>
+rrsreadline doctor [--shell zsh|bash|fish] [--history-file PATH]
 rrsreadline --version | --help
 ```
 
-`suggest` es el protocolo entre los adaptadores y el binario:
+`suggest` es el protocolo entre los adaptadores y el binario (versión 2,
+compatible con la anterior):
 
 - Las opciones pueden ir en cualquier orden (también como `--opción=valor`)
   antes de la consulta; `--` termina las opciones y el resto de argumentos,
@@ -80,25 +150,81 @@ rrsreadline --version | --help
 - `--history-file` recibe el `$HISTFILE` del shell; un valor vacío equivale a
   no indicarlo. Los adaptadores siempre lo pasan y siempre terminan las
   opciones con `--`.
-- La salida es una sugerencia por línea, de la más reciente a la más antigua.
-  El protocolo es **basado en líneas**: las entradas multilínea nunca se
-  imprimen. Una consulta vacía no imprime nada.
+- **Registros.** Cada sugerencia es un registro. El orden es de la más
+  reciente a la más antigua (`prefix`, `contains`) o de mejor a peor
+  (`fuzzy`). Una consulta vacía no imprime nada.
+  - Sin `--null` (modo de líneas): cada registro termina en `\n`. Las
+    entradas multilínea **no** se imprimen.
+  - Con `--null`: cada registro termina en un byte NUL en lugar de `\n`, y
+    las entradas multilínea **sí** se imprimen (el comando tal cual, con
+    saltos de línea reales).
+  - Sin `--display-width`, el registro es el comando. Con
+    `--display-width N` (entero `N ≥ 1`, combinable con `--null`), el
+    registro es `<comando>`, el byte `0x1F` (separador de unidad ASCII) y
+    `<visualización>`: la representación de una línea descrita en
+    [Visualización](#visualización-srcdisplayrs), de como máximo `N`
+    columnas. El locale es UTF-8 si la primera variable no vacía entre
+    `LC_ALL`, `LC_CTYPE` y `LANG` contiene `UTF-8` o `utf8` (la misma regla
+    que `doctor`).
+  - `<comando>` nunca se modifica: es lo que el adaptador inserta en la línea.
+  - Las entradas que contienen NUL o `0x1F` nunca se imprimen (en ningún
+    modo), y sin `--null` tampoco las que contienen `\n`. Se descartan antes
+    de aplicar `max_suggestions`.
+  - Sin `--null` ni `--display-width`, la salida es la misma que en la
+    versión 1 (salvo las entradas con NUL o `0x1F`, que antes se imprimían y
+    rompían el registro).
 - Si el archivo de historial no existe, no imprime nada y termina con código 0
   (se ejecuta en cada pulsación, así que no debe llenar stderr). Un error de
-  uso (por ejemplo, un shell desconocido) termina con código 2; cualquier otro
-  error se informa en stderr con código 1. Los adaptadores descartan stderr
-  para no corromper el prompt; `doctor` es la herramienta de diagnóstico.
+  uso (por ejemplo, un shell desconocido, `--display-width 0` o `--null` en
+  `doctor`) termina con código 2; cualquier otro error se informa en stderr
+  con código 1. Los adaptadores descartan stderr para no corromper el prompt;
+  `doctor` es la herramienta de diagnóstico.
+
+Ejemplo: si la única coincidencia es el comando de tres líneas `for i in 1 2;
+do` / `  echo $i` / `done`, `suggest --null --display-width 20 -- for` escribe
+lo siguiente en un locale UTF-8 (`⏎` es un salto de línea real, `␟` el byte
+`0x1F` y `␀` el byte NUL):
+
+```text
+for i in 1 2; do⏎  echo $i⏎done␟for i in 1 2; do ↵ …␀
+```
+
+Sin `--null`, la misma llamada no imprime nada (la entrada es multilínea);
+con `git status` en el historial, `suggest --display-width 6 -- git` escribe
+`git status␟git s…⏎`.
 
 `doctor` muestra la versión, el shell (de `--shell`, de `$SHELL` o Zsh por
-defecto), la ruta de configuración y si existe y se pudo interpretar, las
-advertencias, la configuración efectiva, el historial resuelto con su origen y
-número de entradas (y cuántas son multilínea o UTF-8 inválido) y si el locale
+defecto; reconoce `zsh`, `bash` y `fish`), la ruta de configuración y si
+existe y se pudo interpretar, las advertencias, la configuración efectiva, el
+historial resuelto con su origen y número de entradas (y cuántas son
+multilínea, que solo se listan con `--null`, o UTF-8 inválido) y si el locale
 (`LC_ALL`, `LC_CTYPE`, `LANG`) parece UTF-8. Termina con código 1 si encuentra
 errores (por ejemplo, un historial inexistente o una configuración que no se
 puede interpretar).
 
 `init bash` lee la configuración para fijar en el script el número máximo de
-filas de la lista (`max_suggestions`); `init zsh` no depende de ella.
+filas de la lista (`max_suggestions`); `init zsh` no depende de ella. `init
+fish` todavía no existe (termina con código 2), aunque `suggest` y `doctor`
+ya leen el historial de Fish.
+
+### Rendimiento
+
+`suggest` se ejecuta en cada pulsación. Medido con un binario de release en
+un Apple M1 Max sobre historiales sintéticos de Zsh (`EXTENDED_HISTORY`,
+multilínea y bytes Meta), incluido el arranque del proceso (unos 3 ms): con
+`prefix` o `contains` y una consulta frecuente, la lectura hacia atrás para en
+cuanto tiene `max_suggestions` resultados y tarda unos 3 ms con 10 mil, 100
+mil o 1 millón de líneas. El peor caso (ninguna coincidencia, hay que leer
+todo) tarda unos 10-13 ms con 100 mil líneas, y `fuzzy`, que siempre lee
+todo, entre 13 y 16 ms con 100 mil líneas. Antes, cualquier consulta tardaba
+unos 18-23 ms con 100 mil líneas y 145-190 ms con un millón.
+
+No hay caché en disco: el modo habitual ya no depende del tamaño del
+historial, y una caché invalidada por `mtime` y tamaño se invalidaría tras
+cada comando con `INC_APPEND_HISTORY`/`SHARE_HISTORY` de Zsh o `history -a` en
+Bash, así que la primera consulta de cada línea pagaría la lectura completa
+más la escritura de la caché, a cambio de unos pocos milisegundos en el resto
+y de gestionar archivos obsoletos, corruptos o compartidos entre shells.
 
 ## Adaptadores (`src/shell/`)
 
@@ -215,12 +341,19 @@ Bash 3.2 de macOS no sirve.
 ## Estrategia de pruebas
 
 - **Pruebas unitarias** en cada módulo: configuración (tolerancia, XDG,
-  precedencia del historial), formatos de historial, coincidencias y el
+  precedencia del historial), formatos de historial (incluida la equivalencia
+  entre la lectura hacia atrás y la de referencia sobre historiales
+  aleatorios), coincidencias (órdenes esperados de `fuzzy`, la programación
+  dinámica frente a una búsqueda exhaustiva, la poda frente a una
+  clasificación de referencia), anchos y recortes de la visualización (ASCII,
+  `ñ`, marcas combinantes, `漢字`, emoji, caracteres de control) y el
   contenido de los scripts generados (hooks, ausencia de trampa `DEBUG`,
   encadenado de `PROMPT_COMMAND`, `--history-file` y `--`).
 - **Pruebas del binario** (`tests/cli.rs`): ejecutan `suggest` y `doctor`
   contra historiales y configuraciones temporales para fijar el contrato
-  (códigos de salida, *metafy*, marcas de tiempo, multilínea, precedencia).
+  (códigos de salida, *metafy*, marcas de tiempo, multilínea, `--null`,
+  `--display-width`, locales no UTF-8, Fish, precedencia, compatibilidad de
+  las formas antiguas y un historial de 40 000 entradas leído en bloques).
 - **Pruebas de integración PTY** (`tests/zsh_integration.rs`,
   `tests/bash_integration.rs`): el arnés de `tests/common/mod.rs` arranca un
   shell real con `forkpty`, un `HOME` desechable, un entorno sin variables del
@@ -246,14 +379,9 @@ que una futura integración propia siga siendo posible.
 
 ## Decisiones pendientes
 
-- Representar comandos multilínea en el protocolo (hoy se omiten).
-- Búsqueda fuzzy opcional.
-- Caché del historial en el binario, invalidada por `mtime`: hoy cada llamada
-  a `suggest` lee y analiza el archivo completo.
-- Sanear caracteres de control en la salida de `suggest` (hoy solo el
-  adaptador de Bash los sustituye al dibujar).
-- Ancho de visualización: Bash cuenta caracteres, no columnas, así que los
-  caracteres anchos de Asia oriental pueden descuadrar el recorte; Zsh no
-  recorta las sugerencias largas.
+- Adoptar el protocolo v2 en los adaptadores: `--null` para ofrecer comandos
+  multilínea y `--display-width` para dibujar con anchos reales (hoy Bash
+  cuenta caracteres, no columnas, y sustituye él mismo los caracteres de
+  control; Zsh no recorta las sugerencias largas).
 - Modo de comandos de vi en Bash.
-- Diseño del adaptador de Fish.
+- Adaptador de Fish (`init fish`).

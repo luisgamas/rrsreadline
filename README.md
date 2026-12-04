@@ -232,7 +232,7 @@ Configuration is optional and shared by both shells. It is read from
 from `~/.config/rrsreadline/config.toml`. Every key is optional:
 
 ```toml
-matching = "prefix"        # or "contains"
+matching = "prefix"        # or "contains", "fuzzy"
 max_suggestions = 10
 case_sensitive = false
 # history_file = "~/.zsh_history"
