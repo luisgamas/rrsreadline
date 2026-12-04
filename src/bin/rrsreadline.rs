@@ -1,5 +1,5 @@
 use rrsreadline::config::Config;
-use rrsreadline::history;
+use rrsreadline::history::{self, HistoryFormat};
 use rrsreadline::matching::Matcher;
 use rrsreadline::shell::bash;
 use rrsreadline::shell::zsh;
@@ -49,13 +49,24 @@ fn suggest(shell: &str, query: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let config = Config::load_for_shell(shell);
-    let history = history::load_file(&config.history_path())?;
+    let format = if shell == "bash" {
+        HistoryFormat::Bash
+    } else {
+        HistoryFormat::Zsh
+    };
+    let history = history::load_file(&config.history_path(), format)?;
+    // The output is line-based, so multi-line commands cannot be represented.
+    let entries = history
+        .into_entries()
+        .into_iter()
+        .filter(|entry| !entry.contains('\n'))
+        .collect::<Vec<_>>();
     let matcher = Matcher::new(
         config.matching,
         config.case_sensitive,
         config.max_suggestions,
     );
-    for suggestion in matcher.suggest(history.entries(), query) {
+    for suggestion in matcher.suggest(&entries, query) {
         println!("{}", suggestion.text);
     }
     Ok(())
