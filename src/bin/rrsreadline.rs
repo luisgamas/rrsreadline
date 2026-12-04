@@ -151,22 +151,12 @@ fn parse_display_width(value: &str) -> Result<usize, String> {
 
 fn run(command: Command) -> i32 {
     match command {
-        Command::Version => {
-            println!("rrsreadline {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
-        Command::Help => {
-            print_help();
-            0
-        }
-        Command::Init(Shell::Zsh) => {
-            print!("{}", zsh::generate());
-            0
-        }
+        Command::Version => print_text(&format!("rrsreadline {}\n", env!("CARGO_PKG_VERSION"))),
+        Command::Help => print_text(&help_text()),
+        Command::Init(Shell::Zsh) => print_text(&zsh::generate()),
         Command::Init(Shell::Bash) => {
             let loaded = config::load(&Environment::from_process());
-            print!("{}", bash::generate(&loaded.config));
-            0
+            print_text(&bash::generate(&loaded.config))
         }
         Command::Init(Shell::Fish) => unreachable!("rejected while parsing"),
         Command::Suggest { options, query } => match suggest(&options, &query) {
@@ -269,27 +259,67 @@ fn null_record_safe(entry: &str) -> bool {
     !entry.bytes().any(|byte| matches!(byte, b'\0' | 0x1f))
 }
 
+/// Writes `text` to stdout. A closed pipe (for example `rrsreadline doctor |
+/// head -1`) is not an error: the reader has everything it wanted.
+fn write_stdout(text: &str) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write to stdout: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Prints `text` and returns the exit status.
+fn print_text(text: &str) -> i32 {
+    match write_stdout(text) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("rrsreadline: {message}");
+            1
+        }
+    }
+}
+
 /// Collects diagnostic output and counts errors.
 #[derive(Default)]
 struct Report {
     errors: usize,
+    /// The report, printed at once when it is complete.
+    text: String,
 }
 
 impl Report {
-    fn error(&mut self, message: impl AsRef<str>) {
-        self.errors += 1;
-        println!("  error: {}", message.as_ref());
+    fn line(&mut self, arguments: std::fmt::Arguments<'_>) {
+        self.text.push_str(&arguments.to_string());
+        self.text.push('\n');
     }
 
-    fn warning(&self, message: impl AsRef<str>) {
-        println!("  warning: {}", message.as_ref());
+    fn error(&mut self, message: impl AsRef<str>) {
+        self.errors += 1;
+        self.line(format_args!("  error: {}", message.as_ref()));
     }
+
+    fn warning(&mut self, message: impl AsRef<str>) {
+        self.line(format_args!("  warning: {}", message.as_ref()));
+    }
+}
+
+/// Appends a line to a [`Report`], like `println!`.
+macro_rules! outln {
+    ($report:expr, $($argument:tt)*) => {
+        $report.line(format_args!($($argument)*))
+    };
 }
 
 fn doctor(options: &Options) -> i32 {
     let mut report = Report::default();
     let environment = Environment::from_process();
-    println!("rrsreadline {}", env!("CARGO_PKG_VERSION"));
+    outln!(report, "rrsreadline {}", env!("CARGO_PKG_VERSION"));
 
     let (shell, shell_source) = match options.shell {
         Some(shell) => (shell, "--shell"),
@@ -298,26 +328,27 @@ fn doctor(options: &Options) -> i32 {
             None => (Shell::Zsh, "default"),
         },
     };
-    println!("shell: {shell} (from {shell_source})");
+    outln!(report, "shell: {shell} (from {shell_source})");
 
     let loaded = config::load(&environment);
     doctor_config(&loaded, &mut report);
 
     let config = &loaded.config;
-    println!("settings:");
-    println!("  matching = {}", config.matching.name());
-    println!("  max_suggestions = {}", config.max_suggestions);
-    println!("  case_sensitive = {}", config.case_sensitive);
+    outln!(report, "settings:");
+    outln!(report, "  matching = {}", config.matching.name());
+    outln!(report, "  max_suggestions = {}", config.max_suggestions);
+    outln!(report, "  case_sensitive = {}", config.case_sensitive);
     match &config.history_file {
-        Some(path) => println!("  history_file = {path:?}"),
-        None => println!("  history_file = (not set)"),
+        Some(path) => outln!(report, "  history_file = {path:?}"),
+        None => outln!(report, "  history_file = (not set)"),
     }
 
     let location =
         config::resolve_history(config, options.history_file.as_deref(), shell, &environment);
     match location.path() {
         None => {
-            println!(
+            outln!(
+                report,
                 "history file: {} ({})",
                 location.configured,
                 location.source.describe()
@@ -325,7 +356,8 @@ fn doctor(options: &Options) -> i32 {
             report.error("cannot expand `~`: HOME is not set");
         }
         Some(path) => {
-            println!(
+            outln!(
+                report,
                 "history file: {} ({})",
                 path.display(),
                 location.source.describe()
@@ -337,9 +369,14 @@ fn doctor(options: &Options) -> i32 {
                         .iter()
                         .filter(|entry| entry.contains('\n'))
                         .count();
-                    println!("  readable: yes, {} entries", history.entries().len());
+                    outln!(
+                        report,
+                        "  readable: yes, {} entries",
+                        history.entries().len()
+                    );
                     if multiline > 0 {
-                        println!(
+                        outln!(
+                            report,
                             "  note: {multiline} multi-line entries (only listed by `suggest --null`)"
                         );
                     }
@@ -358,37 +395,46 @@ fn doctor(options: &Options) -> i32 {
         }
     }
     if location.source == HistorySource::Default && shell != Shell::Fish {
-        println!(
+        outln!(
+            report,
             "  note: the shell integration passes $HISTFILE; run `rrsreadline doctor --shell {shell} --history-file \"$HISTFILE\"` to check that file"
         );
     }
 
     let locale = locale_status(|name| std::env::var(name).ok());
-    println!("locale: {}", locale.description);
+    outln!(report, "locale: {}", locale.description);
     if !locale.utf8 {
         report.warning(
             "the locale does not look UTF-8; non-ASCII commands may be displayed incorrectly",
         );
     }
 
-    if report.errors == 0 {
-        println!("status: ok");
+    let status = if report.errors == 0 {
+        outln!(report, "status: ok");
         0
     } else {
-        println!("status: {} error(s)", report.errors);
+        let errors = report.errors;
+        outln!(report, "status: {errors} error(s)");
         1
+    };
+    match write_stdout(&report.text) {
+        Ok(()) => status,
+        Err(message) => {
+            eprintln!("rrsreadline: {message}");
+            1
+        }
     }
 }
 
 fn doctor_config(loaded: &LoadedConfig, report: &mut Report) {
     match &loaded.path {
-        None => println!("config file: (unknown: HOME is not set)"),
-        Some(path) => println!("config file: {}", path.display()),
+        None => outln!(report, "config file: (unknown: HOME is not set)"),
+        Some(path) => outln!(report, "config file: {}", path.display()),
     }
     match &loaded.status {
-        ConfigStatus::NoPath => println!("  using defaults"),
-        ConfigStatus::Missing => println!("  not found; using defaults"),
-        ConfigStatus::Loaded => println!("  loaded"),
+        ConfigStatus::NoPath => outln!(report, "  using defaults"),
+        ConfigStatus::Missing => outln!(report, "  not found; using defaults"),
+        ConfigStatus::Loaded => outln!(report, "  loaded"),
         ConfigStatus::Unreadable(error) => {
             report.error(format!("cannot read: {error}; using defaults"));
         }
@@ -435,8 +481,8 @@ fn locale_status(lookup: impl Fn(&str) -> Option<String>) -> LocaleStatus {
     }
 }
 
-fn print_help() {
-    println!(
+fn help_text() -> String {
+    format!(
         "rrsreadline {version}
 Shell history suggestions for Zsh, Bash and Fish history files.
 
@@ -474,9 +520,10 @@ suggest output: one record per suggestion, terminated by a newline (or NUL with
 entries are skipped; entries containing NUL or 0x1F are always skipped.
 
 Configuration file: $XDG_CONFIG_HOME/rrsreadline/config.toml if it exists,
-otherwise ~/.config/rrsreadline/config.toml.",
+otherwise ~/.config/rrsreadline/config.toml.
+",
         version = env!("CARGO_PKG_VERSION")
-    );
+    )
 }
 
 #[cfg(test)]
