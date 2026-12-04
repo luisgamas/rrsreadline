@@ -181,25 +181,71 @@ rrsreadline doctor --shell zsh --history-file "$HISTFILE"
 
 ## Bash
 
-El adaptador de Bash requiere Bash 4 o posterior porque utiliza las variables
-modificables `READLINE_LINE` y `READLINE_POINT`. El Bash 3.2 incluido con
-macOS es demasiado antiguo para una integración completa. Instala una versión
-actual con Homebrew:
+El adaptador de Bash requiere Bash 4.4 o posterior (se prueba con 4.4, 5.0,
+5.1, 5.2 y 5.3) porque utiliza `bind -x` con las variables modificables
+`READLINE_LINE` y `READLINE_POINT`. El Bash 3.2 incluido con macOS es demasiado
+antiguo para la integración. Instala una versión actual con Homebrew:
 
 ```sh
 brew install bash
 ```
 
-Después inicia ese Bash y evalúa:
+Después inicia ese Bash y evalúa, cerca del final de `~/.bashrc`:
 
 ```sh
 eval "$(rrsreadline init bash)"
 ```
 
-Usa Up/Down para navegar y Enter para ejecutar el comando seleccionado.
-Presiona Escape para ocultar las predicciones y devolver Up/Down al historial
-nativo. Tab conserva el completado nativo de comandos,
-rutas y archivos de Bash.
+Mientras escribes, una lista bajo el prompt muestra sugerencias del historial
+para el texto anterior al cursor:
+
+- Up/Down resaltan un elemento (`❯`, o `>` si el locale no es UTF-8) y lo
+  muestran como vista previa en la línea. Si escribes o pulsas Backspace
+  mientras un elemento solo está resaltado, se continúa desde el texto que
+  habías escrito.
+- Enter o Tab aceptan el elemento resaltado sin ejecutarlo: la línea contiene
+  el elemento, el cursor queda al final y la lista desaparece. Sigue oculta
+  hasta que editas la línea; escribir, Backspace, Delete, Ctrl-W, Ctrl-U,
+  Ctrl-K o Alt-Backspace muestran sugerencias para el nuevo texto. Un segundo
+  Enter lo ejecuta.
+- Enter sin ningún elemento resaltado ejecuta el comando. Primero se borra la
+  lista, así que la salida empieza en la fila siguiente al prompt y el
+  siguiente prompt empieza sin lista. Ctrl-C y Ctrl-G también la borran.
+- Escape oculta la lista. Con la lista oculta o vacía, Up/Down ejecutan el
+  comando de Readline que las flechas tenían asignado antes
+  (`previous-history` o, por ejemplo, `history-search-backward` desde
+  `~/.inputrc`), así que los comandos de la sesión actual están disponibles.
+  Tab conserva el completado nativo de comandos, rutas y archivos de Bash
+  cuando no hay ningún elemento resaltado.
+
+Detalles y efectos secundarios:
+
+- Las sugerencias se leen de `$HISTFILE` (se pasa con `--history-file`).
+- Si el prompt está cerca del final de la terminal, la terminal se desplaza
+  para que la lista sea visible. Las sugerencias largas se recortan al ancho
+  de la terminal. El ancho del prompt se calcula una vez por prompt con
+  `${PS1@P}`, lo que ejecuta una vez más las sustituciones de comandos de
+  `PS1`.
+- Las teclas que llegan juntas (escritura rápida o un pegado sin *bracketed
+  paste*) ejecutan `rrsreadline` una sola vez. Un pegado con *bracketed paste*
+  lo inserta el propio Readline; la lista reaparece con la siguiente tecla.
+- `PROMPT_COMMAND` (una cadena o, en Bash 5.1+, un array) se amplía sin
+  reemplazarlo y se conserva `$?` para los comandos que ya contenía. No se
+  instala ninguna trampa `DEBUG` ni se cambian variables de Readline como
+  `bind-tty-special-chars` o `keyseq-timeout`.
+- Bash espera `keyseq-timeout` (0,5 s por defecto) tras un Escape aislado antes
+  de ocultar la lista, porque Escape también inicia otras secuencias de
+  teclas. Añade `bind 'set keyseq-timeout 50'` a `~/.bashrc` para un Escape más
+  rápido (las teclas Meta escritas como Escape seguido de otra tecla tendrán
+  que escribirse rápido).
+- Se reasignan en el keymap actual (normalmente `emacs`) las teclas
+  imprimibles, Backspace, Enter, Tab (mientras hay un elemento resaltado),
+  Up/Down, Ctrl-P/Ctrl-N, Escape y Ctrl-G. Como Backspace ya no es
+  `backward-delete-char`, termina una búsqueda incremental con Ctrl-R en lugar
+  de editar el texto buscado. Ctrl-W, Ctrl-U, Ctrl-K, Alt-D y Alt-Backspace
+  siguen ejecutando sus comandos de Readline, pero los cortes consecutivos ya
+  no se acumulan en una sola entrada del *kill ring*.
+- La entrada no ASCII actualiza la lista en locales UTF-8.
 
 ## Desarrollo
 
