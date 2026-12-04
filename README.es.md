@@ -149,16 +149,23 @@ rutas y archivos de Bash.
 
 ## Desarrollo
 
+La versión mínima de Rust soportada (MSRV) es 1.88.
+
 ```sh
-cargo test
+cargo test --all-targets --locked -- --test-threads=1
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo deny check   # requiere cargo-deny
 ```
 
 En sistemas Unix, `cargo test` ejecuta pruebas de integración PTY para Bash y
 Zsh. Las pruebas de Bash requieren Bash 4+ y las de Zsh requieren `zsh` en
-`PATH`. Las mismas comprobaciones se ejecutan para macOS y Linux en GitHub
-Actions.
+`PATH`; se ejecutan con un `HOME` temporal y una configuración regional UTF-8,
+independientes de tu propia configuración de shell. El arnés compartido está en
+`tests/common/mod.rs`. GitHub Actions ejecuta estas comprobaciones en macOS y
+Linux, además de una verificación de la MSRV, `cargo-deny` (avisos de
+seguridad, licencias, prohibiciones y orígenes) y una compilación de cada
+objetivo de release.
 
 La arquitectura y el roadmap están documentados en
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y

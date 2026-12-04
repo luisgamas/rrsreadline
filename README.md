@@ -144,15 +144,22 @@ path, and file completion key.
 
 ## Development
 
+The minimum supported Rust version (MSRV) is 1.88.
+
 ```sh
-cargo test
+cargo test --all-targets --locked -- --test-threads=1
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo deny check   # requires cargo-deny
 ```
 
 On Unix systems, `cargo test` runs Bash and Zsh pseudo-terminal integration
-tests. Bash tests require Bash 4+ and Zsh tests require `zsh` on `PATH`.
-The same checks run for macOS and Linux in GitHub Actions.
+tests. Bash tests require Bash 4+ and Zsh tests require `zsh` on `PATH`; they
+run with a temporary `HOME` and a UTF-8 locale, independent of your own shell
+configuration. The shared harness lives in `tests/common/mod.rs`.
+GitHub Actions runs these checks on macOS and Linux, plus an MSRV check,
+`cargo-deny` (advisories, licenses, bans and sources) and a build of every
+release target.
 
 The architecture and implementation roadmap are documented in
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
