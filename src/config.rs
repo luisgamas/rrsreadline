@@ -1,18 +1,91 @@
-use serde::{Deserialize, Serialize};
+//! User configuration and history file resolution.
+//!
+//! The configuration file is optional and parsed leniently: a TOML syntax
+//! error falls back to the defaults, and an invalid individual value falls
+//! back to that value's default while the rest of the file still applies.
+//! Every problem is reported as a human-readable warning (shown by
+//! `rrsreadline doctor`) instead of failing the keystroke-driven `suggest`.
+
+use crate::history::HistoryFormat;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::env;
+use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_ZSH_HISTORY_FILE: &str = "~/.zsh_history";
-const DEFAULT_BASH_HISTORY_FILE: &str = "~/.bash_history";
+/// Shells with an integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Zsh,
+    Bash,
+}
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
+impl Shell {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "zsh" => Some(Self::Zsh),
+            "bash" => Some(Self::Bash),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zsh => "zsh",
+            Self::Bash => "bash",
+        }
+    }
+
+    pub fn history_format(self) -> HistoryFormat {
+        match self {
+            Self::Zsh => HistoryFormat::Zsh,
+            Self::Bash => HistoryFormat::Bash,
+        }
+    }
+
+    /// History file used when neither the configuration nor the shell
+    /// integration provides one.
+    pub fn default_history_file(self) -> &'static str {
+        match self {
+            Self::Zsh => "~/.zsh_history",
+            Self::Bash => "~/.bash_history",
+        }
+    }
+}
+
+impl fmt::Display for Shell {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchingMode {
+    #[default]
+    Prefix,
+    Contains,
+}
+
+impl MatchingMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Prefix => "prefix",
+            Self::Contains => "contains",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub matching: MatchingMode,
     pub max_suggestions: usize,
     pub case_sensitive: bool,
-    pub history_file: String,
+    /// History file explicitly configured by the user, if any. It takes
+    /// precedence over the path passed by the shell integration.
+    pub history_file: Option<String>,
 }
 
 impl Default for Config {
@@ -21,91 +94,287 @@ impl Default for Config {
             matching: MatchingMode::Prefix,
             max_suggestions: 10,
             case_sensitive: false,
-            history_file: DEFAULT_ZSH_HISTORY_FILE.to_owned(),
+            history_file: None,
         }
     }
 }
 
 impl Config {
-    pub fn load() -> Self {
-        Self::load_for_shell("zsh")
+    /// Parses a configuration file's contents. Never fails: problems are
+    /// returned as warnings and the affected values keep their defaults.
+    pub fn from_toml_str(contents: &str) -> (Self, Vec<String>) {
+        let (config, warnings, _) = Self::parse(contents);
+        (config, warnings)
     }
 
-    pub fn load_for_shell(shell: &str) -> Self {
-        let mut config = Self::for_shell(shell);
-        let Some(home) = home_dir() else {
-            return config;
-        };
-        let path = home.join(".config/rrsreadline/config.toml");
-        let Ok(contents) = fs::read_to_string(path) else {
-            return config;
-        };
-        let Ok(table) = toml::from_str::<toml::Value>(&contents) else {
-            return config;
-        };
-        if let Some(value) = table.get("matching")
-            && let Ok(parsed) = value.clone().try_into()
-        {
-            config.matching = parsed;
-        }
-        if let Some(value) = table.get("max_suggestions")
-            && let Some(parsed) = value.as_integer().and_then(|n| usize::try_from(n).ok())
-        {
-            config.max_suggestions = parsed;
-        }
-        if let Some(value) = table.get("case_sensitive")
-            && let Some(parsed) = value.as_bool()
-        {
-            config.case_sensitive = parsed;
-        }
-        if let Some(value) = table.get("history_file")
-            && let Some(parsed) = value.as_str()
-        {
-            config.history_file = parsed.to_owned();
-        }
-        config
-    }
-
-    fn for_shell(shell: &str) -> Self {
+    /// Like [`Config::from_toml_str`], also reporting whether the contents
+    /// were syntactically valid TOML.
+    fn parse(contents: &str) -> (Self, Vec<String>, bool) {
         let mut config = Self::default();
-        if shell == "bash" {
-            config.history_file = DEFAULT_BASH_HISTORY_FILE.to_owned();
+        let mut warnings = Vec::new();
+        let mut table = match toml::from_str::<toml::Table>(contents) {
+            Ok(table) => table,
+            Err(error) => {
+                warnings.push(syntax_error_message(contents, &error));
+                return (config, warnings, false);
+            }
+        };
+
+        if let Some(value) = take(
+            &mut table,
+            "matching",
+            "\"prefix\" or \"contains\"",
+            &mut warnings,
+        ) {
+            config.matching = value;
         }
-        config
-    }
-
-    pub fn history_path(&self) -> PathBuf {
-        expand_tilde(&self.history_file)
+        if let Some(value) = take(
+            &mut table,
+            "max_suggestions",
+            "a non-negative integer",
+            &mut warnings,
+        ) {
+            config.max_suggestions = value;
+        }
+        if let Some(value) = take(&mut table, "case_sensitive", "true or false", &mut warnings) {
+            config.case_sensitive = value;
+        }
+        if let Some(value) = take::<String>(&mut table, "history_file", "a string", &mut warnings) {
+            if value.is_empty() {
+                warnings.push("`history_file` is empty; ignoring it".to_owned());
+            } else {
+                config.history_file = Some(value);
+            }
+        }
+        for key in table.keys() {
+            warnings.push(format!("unknown key `{key}` ignored"));
+        }
+        (config, warnings, true)
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
+/// Removes `key` from `table` and deserializes it, recording a warning and
+/// returning `None` when the value has the wrong type or is out of range.
+fn take<T: DeserializeOwned>(
+    table: &mut toml::Table,
+    key: &str,
+    expected: &str,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    let value = table.remove(key)?;
+    let shown = value.to_string();
+    match value.try_into() {
+        Ok(parsed) => Some(parsed),
+        Err(_) => {
+            warnings.push(format!(
+                "invalid value for `{key}`: expected {expected}, found {shown}; using the default"
+            ));
+            None
+        }
+    }
 }
 
-fn expand_tilde(value: &str) -> PathBuf {
-    if let Some(home) = home_dir() {
+fn syntax_error_message(contents: &str, error: &toml::de::Error) -> String {
+    let location = error.span().and_then(|span| {
+        let before = contents.get(..span.start)?;
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+        Some(format!(" at line {line}, column {column}"))
+    });
+    format!(
+        "TOML syntax error{}: {}; using the default configuration",
+        location.unwrap_or_default(),
+        error.message().trim()
+    )
+}
+
+/// Environment values that influence configuration and path resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Environment {
+    pub home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+}
+
+impl Environment {
+    pub fn from_process() -> Self {
+        let path = |name| {
+            env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            home: path("HOME"),
+            xdg_config_home: path("XDG_CONFIG_HOME"),
+        }
+    }
+
+    /// `$XDG_CONFIG_HOME/rrsreadline/config.toml`, falling back to
+    /// `~/.config/rrsreadline/config.toml`. Relative `XDG_CONFIG_HOME` values
+    /// are ignored, as required by the XDG Base Directory specification.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        let base = match &self.xdg_config_home {
+            Some(xdg) if xdg.is_absolute() => xdg.clone(),
+            _ => self.home.as_ref()?.join(".config"),
+        };
+        Some(base.join("rrsreadline").join("config.toml"))
+    }
+
+    /// Expands a leading `~` or `~/`. Returns `None` when the value needs a
+    /// home directory that is not known.
+    pub fn expand_tilde(&self, value: &str) -> Option<PathBuf> {
         if value == "~" {
-            return home;
+            return self.home.clone();
         }
         if let Some(rest) = value.strip_prefix("~/") {
-            return home.join(rest);
+            return self.home.as_ref().map(|home| home.join(rest));
         }
+        Some(PathBuf::from(value))
     }
-    Path::new(value).to_path_buf()
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MatchingMode {
-    #[default]
-    Prefix,
-    Contains,
+/// State of the configuration file after loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigStatus {
+    /// No configuration path could be determined (no `HOME`).
+    NoPath,
+    /// The file does not exist; defaults are used.
+    Missing,
+    /// The file was read and parsed (possibly with warnings).
+    Loaded,
+    /// The file exists but could not be read; defaults are used.
+    Unreadable(String),
+    /// The file is not valid TOML; defaults are used.
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub path: Option<PathBuf>,
+    pub status: ConfigStatus,
+    pub warnings: Vec<String>,
+}
+
+/// Loads the configuration file for `environment`.
+pub fn load(environment: &Environment) -> LoadedConfig {
+    load_from(environment.config_path())
+}
+
+/// Loads the configuration from `path` (if any).
+pub fn load_from(path: Option<PathBuf>) -> LoadedConfig {
+    let mut loaded = LoadedConfig {
+        config: Config::default(),
+        path,
+        status: ConfigStatus::NoPath,
+        warnings: Vec::new(),
+    };
+    let Some(path) = &loaded.path else {
+        return loaded;
+    };
+    match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            loaded.status = ConfigStatus::Missing;
+        }
+        Err(error) => {
+            loaded.status = ConfigStatus::Unreadable(error.to_string());
+        }
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Err(_) => {
+                loaded.status = ConfigStatus::Invalid;
+                loaded.warnings.push(
+                    "configuration file is not valid UTF-8; using the default configuration"
+                        .to_owned(),
+                );
+            }
+            Ok(contents) => {
+                let (config, warnings, valid) = Config::parse(&contents);
+                loaded.status = if valid {
+                    ConfigStatus::Loaded
+                } else {
+                    ConfigStatus::Invalid
+                };
+                loaded.config = config;
+                loaded.warnings = warnings;
+            }
+        },
+    }
+    loaded
+}
+
+/// Where the effective history file path came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistorySource {
+    /// `history_file` in the configuration file.
+    Config,
+    /// `--history-file`, normally the shell's `$HISTFILE`.
+    CommandLine,
+    /// The per-shell default.
+    Default,
+}
+
+impl HistorySource {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Config => "history_file in the configuration",
+            Self::CommandLine => "--history-file (the shell's $HISTFILE)",
+            Self::Default => "per-shell default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryLocation {
+    /// The path before `~` expansion.
+    pub configured: String,
+    pub source: HistorySource,
+    expanded: Option<PathBuf>,
+}
+
+impl HistoryLocation {
+    /// The expanded path, or `None` when `~` could not be expanded because
+    /// `HOME` is not set.
+    pub fn path(&self) -> Option<&Path> {
+        self.expanded.as_deref()
+    }
+}
+
+/// Resolves the history file: an explicit `history_file` in the configuration
+/// wins over `--history-file` (passed by the integration from `$HISTFILE`),
+/// which wins over the shell's default. An empty `--history-file` value means
+/// "not provided".
+pub fn resolve_history(
+    config: &Config,
+    command_line: Option<&str>,
+    shell: Shell,
+    environment: &Environment,
+) -> HistoryLocation {
+    let (configured, source) = if let Some(path) = &config.history_file {
+        (path.clone(), HistorySource::Config)
+    } else if let Some(path) = command_line.filter(|path| !path.is_empty()) {
+        (path.to_owned(), HistorySource::CommandLine)
+    } else {
+        (
+            shell.default_history_file().to_owned(),
+            HistorySource::Default,
+        )
+    };
+    HistoryLocation {
+        expanded: environment.expand_tilde(&configured),
+        configured,
+        source,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn environment() -> Environment {
+        Environment {
+            home: Some(PathBuf::from("/home/me")),
+            xdg_config_home: None,
+        }
+    }
 
     #[test]
     fn defaults_are_sensible() {
@@ -113,14 +382,160 @@ mod tests {
         assert_eq!(config.matching, MatchingMode::Prefix);
         assert_eq!(config.max_suggestions, 10);
         assert!(!config.case_sensitive);
-        assert_eq!(config.history_file, DEFAULT_ZSH_HISTORY_FILE);
+        assert_eq!(config.history_file, None);
     }
 
     #[test]
-    fn bash_uses_bash_history_by_default() {
-        assert_eq!(
-            Config::for_shell("bash").history_file,
-            DEFAULT_BASH_HISTORY_FILE
+    fn parses_a_valid_file_without_warnings() {
+        let (config, warnings) = Config::from_toml_str(
+            "matching = \"contains\"\nmax_suggestions = 3\ncase_sensitive = true\nhistory_file = \"~/h\"\n",
         );
+        assert_eq!(
+            config,
+            Config {
+                matching: MatchingMode::Contains,
+                max_suggestions: 3,
+                case_sensitive: true,
+                history_file: Some("~/h".to_owned()),
+            }
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn invalid_values_fall_back_individually() {
+        let (config, warnings) = Config::from_toml_str(
+            "matching = \"fuzzy\"\nmax_suggestions = -1\ncase_sensitive = \"yes\"\nhistory_file = 3\n",
+        );
+        assert_eq!(config, Config::default());
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].contains("`matching`"));
+        assert!(warnings[1].contains("`max_suggestions`"));
+        assert!(warnings[1].contains("-1"));
+        assert!(warnings[2].contains("`case_sensitive`"));
+        assert!(warnings[3].contains("`history_file`"));
+
+        let (config, warnings) = Config::from_toml_str("matching = 1\nmax_suggestions = 4\n");
+        assert_eq!(config.max_suggestions, 4);
+        assert_eq!(config.matching, MatchingMode::Prefix);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn warns_about_unknown_keys_and_empty_history_file() {
+        let (config, warnings) = Config::from_toml_str("max_sugestions = 4\nhistory_file = \"\"\n");
+        assert_eq!(config, Config::default());
+        assert_eq!(
+            warnings,
+            vec![
+                "`history_file` is empty; ignoring it".to_owned(),
+                "unknown key `max_sugestions` ignored".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn syntax_errors_use_defaults_and_report_the_location() {
+        let (config, warnings) = Config::from_toml_str("max_suggestions = 4\nmatching = \n");
+        assert_eq!(config, Config::default());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("TOML syntax error at line 2"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn config_path_respects_xdg_config_home() {
+        assert_eq!(
+            environment().config_path(),
+            Some(PathBuf::from("/home/me/.config/rrsreadline/config.toml"))
+        );
+        let xdg = Environment {
+            xdg_config_home: Some(PathBuf::from("/xdg")),
+            ..environment()
+        };
+        assert_eq!(
+            xdg.config_path(),
+            Some(PathBuf::from("/xdg/rrsreadline/config.toml"))
+        );
+        let relative = Environment {
+            xdg_config_home: Some(PathBuf::from("relative")),
+            ..environment()
+        };
+        assert_eq!(relative.config_path(), environment().config_path());
+        assert_eq!(Environment::default().config_path(), None);
+    }
+
+    #[test]
+    fn load_from_reports_file_status() {
+        let directory =
+            std::env::temp_dir().join(format!("rrsreadline-config-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+
+        assert_eq!(load_from(None).status, ConfigStatus::NoPath);
+        assert_eq!(load_from(Some(path.clone())).status, ConfigStatus::Missing);
+
+        fs::write(&path, "max_suggestions = 2\nextra = 1\n").unwrap();
+        let loaded = load_from(Some(path.clone()));
+        assert_eq!(loaded.status, ConfigStatus::Loaded);
+        assert_eq!(loaded.config.max_suggestions, 2);
+        assert_eq!(loaded.warnings.len(), 1);
+
+        fs::write(&path, "= broken").unwrap();
+        let loaded = load_from(Some(path.clone()));
+        assert_eq!(loaded.status, ConfigStatus::Invalid);
+        assert_eq!(loaded.config, Config::default());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn expands_tilde_only_with_a_home() {
+        let env = environment();
+        assert_eq!(env.expand_tilde("~"), Some(PathBuf::from("/home/me")));
+        assert_eq!(
+            env.expand_tilde("~/.zsh_history"),
+            Some(PathBuf::from("/home/me/.zsh_history"))
+        );
+        assert_eq!(env.expand_tilde("/abs"), Some(PathBuf::from("/abs")));
+        assert_eq!(
+            env.expand_tilde("~other/x"),
+            Some(PathBuf::from("~other/x"))
+        );
+        assert_eq!(Environment::default().expand_tilde("~/x"), None);
+    }
+
+    #[test]
+    fn history_precedence_is_config_then_command_line_then_default() {
+        let env = environment();
+        let configured = Config {
+            history_file: Some("~/configured".to_owned()),
+            ..Config::default()
+        };
+        let location = resolve_history(&configured, Some("/from/histfile"), Shell::Zsh, &env);
+        assert_eq!(location.source, HistorySource::Config);
+        assert_eq!(location.path(), Some(Path::new("/home/me/configured")));
+
+        let location = resolve_history(&Config::default(), Some("~/hist"), Shell::Zsh, &env);
+        assert_eq!(location.source, HistorySource::CommandLine);
+        assert_eq!(location.path(), Some(Path::new("/home/me/hist")));
+
+        let location = resolve_history(&Config::default(), Some(""), Shell::Bash, &env);
+        assert_eq!(location.source, HistorySource::Default);
+        assert_eq!(location.path(), Some(Path::new("/home/me/.bash_history")));
+
+        let location = resolve_history(&Config::default(), None, Shell::Zsh, &env);
+        assert_eq!(location.source, HistorySource::Default);
+        assert_eq!(location.path(), Some(Path::new("/home/me/.zsh_history")));
+    }
+
+    #[test]
+    fn parses_shell_names() {
+        assert_eq!(Shell::parse("zsh"), Some(Shell::Zsh));
+        assert_eq!(Shell::parse("bash"), Some(Shell::Bash));
+        assert_eq!(Shell::parse("fish"), None);
+        assert_eq!(Shell::Bash.history_format(), HistoryFormat::Bash);
     }
 }

@@ -1,79 +1,559 @@
-use rrsreadline::config::Config;
-use rrsreadline::history::{self, HistoryFormat};
+use rrsreadline::config::{self, ConfigStatus, Environment, HistorySource, LoadedConfig, Shell};
+use rrsreadline::history;
 use rrsreadline::matching::Matcher;
 use rrsreadline::shell::bash;
 use rrsreadline::shell::zsh;
+use std::io::{self, Write};
+use std::process;
+
+const USAGE: &str = "\
+Usage:
+  rrsreadline init <zsh|bash>
+  rrsreadline suggest [--shell zsh|bash] [--history-file PATH] [--] <query...>
+  rrsreadline doctor [--shell zsh|bash] [--history-file PATH]
+  rrsreadline --version | --help";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Version,
+    Help,
+    Init(Shell),
+    Suggest { options: Options, query: String },
+    Doctor(Options),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    shell: Option<Shell>,
+    /// `--history-file`; an empty value is treated as "not provided".
+    history_file: Option<String>,
+}
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--version") | Some("-V") => {
-            println!("rrsreadline {}", env!("CARGO_PKG_VERSION"));
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let code = match parse_command(&args) {
+        Ok(command) => run(command),
+        Err(message) => {
+            eprintln!("rrsreadline: {message}");
+            eprintln!("{USAGE}");
+            2
         }
-        Some("--help") | Some("-h") => print_help(),
-        Some("init") => match args.next().as_deref() {
-            Some("zsh") => print!("{}", zsh::generate()),
-            Some("bash") => print!("{}", bash::generate(&Config::load_for_shell("bash"))),
-            _ => {
-                print_help();
-                std::process::exit(2);
-            }
+    };
+    process::exit(code);
+}
+
+fn parse_command(args: &[String]) -> Result<Command, String> {
+    let Some((command, rest)) = args.split_first() else {
+        return Err("missing command".to_owned());
+    };
+    match command.as_str() {
+        "--version" | "-V" => Ok(Command::Version),
+        "--help" | "-h" => Ok(Command::Help),
+        "init" => match rest {
+            [shell] => parse_shell(shell).map(Command::Init),
+            _ => Err("`init` expects exactly one shell: zsh or bash".to_owned()),
         },
-        Some("suggest") => {
-            let mut values = args.collect::<Vec<_>>();
-            let shell = if values.first().map(String::as_str) == Some("--shell") {
-                values.remove(0);
-                if values.is_empty() {
-                    "zsh".to_owned()
-                } else {
-                    values.remove(0)
-                }
-            } else {
-                "zsh".to_owned()
-            };
-            let query = values.join(" ");
-            if let Err(error) = suggest(&shell, &query) {
-                eprintln!("rrsreadline: {error}");
-                std::process::exit(1);
-            }
+        "suggest" => {
+            let (options, query) = parse_options(rest)?;
+            Ok(Command::Suggest {
+                options,
+                query: query.join(" "),
+            })
         }
-        _ => {
-            print_help();
-            std::process::exit(2);
-        }
+        "doctor" => match parse_options(rest)? {
+            (options, []) => Ok(Command::Doctor(options)),
+            (_, [unexpected, ..]) => Err(format!("unexpected argument `{unexpected}`")),
+        },
+        other => Err(format!("unknown command `{other}`")),
     }
 }
 
-fn suggest(shell: &str, query: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Parses leading flags in any order. Parsing stops at `--` or at the first
+/// argument that is not a recognized flag; the remaining arguments are
+/// returned untouched.
+fn parse_options(args: &[String]) -> Result<(Options, &[String]), String> {
+    let mut options = Options::default();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        if arg == "--" {
+            index += 1;
+            break;
+        }
+        if flag != "--shell" && flag != "--history-file" {
+            break;
+        }
+        let value = match inline_value {
+            Some(value) => value,
+            None => {
+                index += 1;
+                args.get(index)
+                    .ok_or_else(|| format!("`{flag}` requires a value"))?
+            }
+        };
+        if flag == "--shell" {
+            options.shell = Some(parse_shell(value)?);
+        } else {
+            options.history_file = Some(value.to_owned()).filter(|path| !path.is_empty());
+        }
+        index += 1;
+    }
+    Ok((options, &args[index..]))
+}
+
+fn parse_shell(value: &str) -> Result<Shell, String> {
+    Shell::parse(value).ok_or_else(|| format!("unsupported shell `{value}` (expected zsh or bash)"))
+}
+
+fn run(command: Command) -> i32 {
+    match command {
+        Command::Version => {
+            println!("rrsreadline {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Command::Help => {
+            print_help();
+            0
+        }
+        Command::Init(Shell::Zsh) => {
+            print!("{}", zsh::generate());
+            0
+        }
+        Command::Init(Shell::Bash) => {
+            let loaded = config::load(&Environment::from_process());
+            print!("{}", bash::generate(&loaded.config));
+            0
+        }
+        Command::Suggest { options, query } => match suggest(&options, &query) {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("rrsreadline: {message}");
+                1
+            }
+        },
+        Command::Doctor(options) => doctor(&options),
+    }
+}
+
+/// Prints matching history entries, one per line. Entries containing a
+/// newline (multi-line commands) cannot be represented in this line-based
+/// protocol and are never printed. A missing history file is not an error:
+/// this runs on every keystroke, so it prints nothing and succeeds.
+fn suggest(options: &Options, query: &str) -> Result<(), String> {
     if query.is_empty() {
         return Ok(());
     }
-    let config = Config::load_for_shell(shell);
-    let format = if shell == "bash" {
-        HistoryFormat::Bash
-    } else {
-        HistoryFormat::Zsh
+    let environment = Environment::from_process();
+    let loaded = config::load(&environment);
+    let shell = options.shell.unwrap_or(Shell::Zsh);
+    let location = config::resolve_history(
+        &loaded.config,
+        options.history_file.as_deref(),
+        shell,
+        &environment,
+    );
+    let Some(path) = location.path() else {
+        return Err(format!(
+            "cannot expand history file `{}`: HOME is not set",
+            location.configured
+        ));
     };
-    let history = history::load_file(&config.history_path(), format)?;
-    // The output is line-based, so multi-line commands cannot be represented.
+    let history = match history::load_file(path, shell.history_format()) {
+        Ok(history) => history,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot read history file {}: {error}",
+                path.display()
+            ));
+        }
+    };
     let entries = history
         .into_entries()
         .into_iter()
         .filter(|entry| !entry.contains('\n'))
         .collect::<Vec<_>>();
+    let config = loaded.config;
     let matcher = Matcher::new(
         config.matching,
         config.case_sensitive,
         config.max_suggestions,
     );
-    for suggestion in matcher.suggest(&entries, query) {
-        println!("{}", suggestion.text);
+
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    let written = matcher
+        .suggest(&entries, query)
+        .iter()
+        .try_for_each(|suggestion| writeln!(output, "{}", suggestion.text))
+        .and_then(|()| output.flush());
+    match written {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write suggestions: {error}"))
+        }
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// Collects diagnostic output and counts errors.
+#[derive(Default)]
+struct Report {
+    errors: usize,
+}
+
+impl Report {
+    fn error(&mut self, message: impl AsRef<str>) {
+        self.errors += 1;
+        println!("  error: {}", message.as_ref());
+    }
+
+    fn warning(&self, message: impl AsRef<str>) {
+        println!("  warning: {}", message.as_ref());
+    }
+}
+
+fn doctor(options: &Options) -> i32 {
+    let mut report = Report::default();
+    let environment = Environment::from_process();
+    println!("rrsreadline {}", env!("CARGO_PKG_VERSION"));
+
+    let (shell, shell_source) = match options.shell {
+        Some(shell) => (shell, "--shell"),
+        None => match login_shell() {
+            Some(shell) => (shell, "$SHELL"),
+            None => (Shell::Zsh, "default"),
+        },
+    };
+    println!("shell: {shell} (from {shell_source})");
+
+    let loaded = config::load(&environment);
+    doctor_config(&loaded, &mut report);
+
+    let config = &loaded.config;
+    println!("settings:");
+    println!("  matching = {}", config.matching.name());
+    println!("  max_suggestions = {}", config.max_suggestions);
+    println!("  case_sensitive = {}", config.case_sensitive);
+    match &config.history_file {
+        Some(path) => println!("  history_file = {path:?}"),
+        None => println!("  history_file = (not set)"),
+    }
+
+    let location =
+        config::resolve_history(config, options.history_file.as_deref(), shell, &environment);
+    match location.path() {
+        None => {
+            println!(
+                "history file: {} ({})",
+                location.configured,
+                location.source.describe()
+            );
+            report.error("cannot expand `~`: HOME is not set");
+        }
+        Some(path) => {
+            println!(
+                "history file: {} ({})",
+                path.display(),
+                location.source.describe()
+            );
+            match history::load_file(path, shell.history_format()) {
+                Ok(history) => {
+                    let multiline = history
+                        .entries()
+                        .iter()
+                        .filter(|entry| entry.contains('\n'))
+                        .count();
+                    println!("  readable: yes, {} entries", history.entries().len());
+                    if multiline > 0 {
+                        println!(
+                            "  note: multi-line entries are never suggested (line-based protocol): {multiline}"
+                        );
+                    }
+                    if history.invalid_entries() > 0 {
+                        report.warning(format!(
+                            "{} entries skipped: not valid UTF-8",
+                            history.invalid_entries()
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    report.error("not found");
+                }
+                Err(error) => report.error(format!("cannot read: {error}")),
+            }
+        }
+    }
+    if location.source == HistorySource::Default {
+        println!(
+            "  note: the shell integration passes $HISTFILE; run `rrsreadline doctor --shell {shell} --history-file \"$HISTFILE\"` to check that file"
+        );
+    }
+
+    let locale = locale_status(|name| std::env::var(name).ok());
+    println!("locale: {}", locale.description);
+    if !locale.utf8 {
+        report.warning(
+            "the locale does not look UTF-8; non-ASCII commands may be displayed incorrectly",
+        );
+    }
+
+    if report.errors == 0 {
+        println!("status: ok");
+        0
+    } else {
+        println!("status: {} error(s)", report.errors);
+        1
+    }
+}
+
+fn doctor_config(loaded: &LoadedConfig, report: &mut Report) {
+    match &loaded.path {
+        None => println!("config file: (unknown: HOME is not set)"),
+        Some(path) => println!("config file: {}", path.display()),
+    }
+    match &loaded.status {
+        ConfigStatus::NoPath => println!("  using defaults"),
+        ConfigStatus::Missing => println!("  not found; using defaults"),
+        ConfigStatus::Loaded => println!("  loaded"),
+        ConfigStatus::Unreadable(error) => {
+            report.error(format!("cannot read: {error}; using defaults"));
+        }
+        ConfigStatus::Invalid => {
+            report.error("could not be parsed (details below); using defaults")
+        }
+    }
+    for warning in &loaded.warnings {
+        report.warning(warning);
+    }
+}
+
+fn login_shell() -> Option<Shell> {
+    let value = std::env::var("SHELL").ok()?;
+    Shell::parse(value.rsplit('/').next()?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LocaleStatus {
+    description: String,
+    utf8: bool,
+}
+
+/// Determines the effective character-type locale following POSIX
+/// precedence: `LC_ALL`, then `LC_CTYPE`, then `LANG`. Empty values are
+/// ignored.
+fn locale_status(lookup: impl Fn(&str) -> Option<String>) -> LocaleStatus {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(value) = lookup(name).filter(|value| !value.is_empty()) {
+            let lowercase = value.to_ascii_lowercase();
+            let utf8 = lowercase.contains("utf-8") || lowercase.contains("utf8");
+            return LocaleStatus {
+                description: format!(
+                    "{name}={value} ({})",
+                    if utf8 { "UTF-8" } else { "not UTF-8" }
+                ),
+                utf8,
+            };
+        }
+    }
+    LocaleStatus {
+        description: "LC_ALL, LC_CTYPE and LANG are unset (C locale, not UTF-8)".to_owned(),
+        utf8: false,
+    }
 }
 
 fn print_help() {
     println!(
-        "usage: rrsreadline <--version | --help | init <zsh|bash> | suggest [--shell <shell>] <query>>"
+        "rrsreadline {version}
+Shell history suggestions for Zsh and Bash.
+
+{USAGE}
+
+Commands:
+  init      Print the integration script; evaluate it from the shell startup file.
+  suggest   Print matching history entries, newest first, one per line. Used by
+            the shell integration on every keystroke. Multi-line history entries
+            are never printed. A missing history file prints nothing.
+  doctor    Check the configuration, history file and locale.
+
+Options:
+  --shell zsh|bash      History format and default history file (suggest
+                        defaults to zsh; doctor defaults to $SHELL, then zsh).
+  --history-file PATH   History file to read, normally the shell's $HISTFILE.
+                        An empty value is ignored. `history_file` in the
+                        configuration file takes precedence.
+  --                    End of options; the remaining arguments form the query.
+
+Configuration file: $XDG_CONFIG_HOME/rrsreadline/config.toml
+                    (default: ~/.config/rrsreadline/config.toml)",
+        version = env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn suggest(shell: Option<Shell>, history_file: Option<&str>, query: &str) -> Command {
+        Command::Suggest {
+            options: Options {
+                shell,
+                history_file: history_file.map(str::to_owned),
+            },
+            query: query.to_owned(),
+        }
+    }
+
+    #[test]
+    fn parses_legacy_suggest_forms() {
+        assert_eq!(
+            parse_command(&args(&["suggest", "git", "st"])),
+            Ok(suggest(None, None, "git st"))
+        );
+        assert_eq!(
+            parse_command(&args(&["suggest", "--shell", "bash", "git"])),
+            Ok(suggest(Some(Shell::Bash), None, "git"))
+        );
+    }
+
+    #[test]
+    fn parses_flags_in_any_order() {
+        let expected = suggest(Some(Shell::Bash), Some("/h"), "ls -la");
+        assert_eq!(
+            parse_command(&args(&[
+                "suggest",
+                "--history-file",
+                "/h",
+                "--shell",
+                "bash",
+                "--",
+                "ls",
+                "-la"
+            ])),
+            Ok(expected)
+        );
+        assert_eq!(
+            parse_command(&args(&[
+                "suggest",
+                "--shell=bash",
+                "--history-file=/h",
+                "ls",
+                "-la"
+            ])),
+            Ok(suggest(Some(Shell::Bash), Some("/h"), "ls -la"))
+        );
+    }
+
+    #[test]
+    fn double_dash_ends_flags() {
+        assert_eq!(
+            parse_command(&args(&["suggest", "--", "--shell", "x"])),
+            Ok(suggest(None, None, "--shell x"))
+        );
+        assert_eq!(
+            parse_command(&args(&["suggest", "--shell", "zsh", "--"])),
+            Ok(suggest(Some(Shell::Zsh), None, ""))
+        );
+    }
+
+    #[test]
+    fn query_starts_at_first_non_flag() {
+        assert_eq!(
+            parse_command(&args(&["suggest", "git", "--shell", "bash"])),
+            Ok(suggest(None, None, "git --shell bash"))
+        );
+        assert_eq!(
+            parse_command(&args(&["suggest", "--unknown", "x"])),
+            Ok(suggest(None, None, "--unknown x"))
+        );
+    }
+
+    #[test]
+    fn empty_history_file_means_not_provided() {
+        assert_eq!(
+            parse_command(&args(&["suggest", "--history-file", "", "--", "git"])),
+            Ok(suggest(None, None, "git"))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_shells_and_missing_values() {
+        assert!(
+            parse_command(&args(&["suggest", "--shell", "fish", "git"]))
+                .unwrap_err()
+                .contains("unsupported shell `fish`")
+        );
+        assert!(
+            parse_command(&args(&["suggest", "--shell"]))
+                .unwrap_err()
+                .contains("requires a value")
+        );
+        assert!(parse_command(&args(&["init", "fish"])).is_err());
+        assert!(parse_command(&args(&["init"])).is_err());
+        assert!(parse_command(&args(&[])).is_err());
+        assert!(parse_command(&args(&["frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn parses_doctor_and_rejects_positional_arguments() {
+        assert_eq!(
+            parse_command(&args(&[
+                "doctor",
+                "--shell",
+                "bash",
+                "--history-file",
+                "~/h"
+            ])),
+            Ok(Command::Doctor(Options {
+                shell: Some(Shell::Bash),
+                history_file: Some("~/h".to_owned()),
+            }))
+        );
+        assert_eq!(
+            parse_command(&args(&["doctor"])),
+            Ok(Command::Doctor(Options::default()))
+        );
+        assert!(parse_command(&args(&["doctor", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parses_init_version_and_help() {
+        assert_eq!(
+            parse_command(&args(&["init", "zsh"])),
+            Ok(Command::Init(Shell::Zsh))
+        );
+        assert_eq!(
+            parse_command(&args(&["init", "bash"])),
+            Ok(Command::Init(Shell::Bash))
+        );
+        assert_eq!(parse_command(&args(&["-V"])), Ok(Command::Version));
+        assert_eq!(parse_command(&args(&["--help"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn locale_follows_posix_precedence() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        assert!(locale_status(env(&[("LANG", "en_US.UTF-8")])).utf8);
+        assert!(locale_status(env(&[("LANG", "C.utf8")])).utf8);
+        assert!(!locale_status(env(&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")])).utf8);
+        assert!(locale_status(env(&[("LC_ALL", ""), ("LC_CTYPE", "UTF-8"), ("LANG", "C")])).utf8);
+        let unset = locale_status(env(&[]));
+        assert!(!unset.utf8);
+        assert!(unset.description.contains("unset"));
+    }
 }
