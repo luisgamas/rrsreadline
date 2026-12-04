@@ -11,6 +11,7 @@ mod common;
 
 use common::{DEFAULT_TIMEOUT, ShellOptions, ShellSession, shell_single_quote};
 use std::process::Command;
+use unicode_width::UnicodeWidthStr;
 
 const BRANCH_HISTORY: &str = "echo RRS_BASH_STATUS\necho RRS_BASH_BRANCH\necho RRS_BASH_LOG\n";
 const MARKER_HISTORY: &str = "echo RRS_OUTPUT_MARKER --one\necho RRS_OUTPUT_MARKER --two\n";
@@ -667,6 +668,454 @@ fn bash_does_not_run_the_binary_for_every_pasted_character() {
     wait_for_list(&mut session, "echo RRS_BASH_", &["echo RRS_BASH_LOG"]);
     let typed = calls(&session) - before;
     assert!(typed <= 2, "expected one lookup for the burst, got {typed}");
+
+    session.send(b"\x03");
+}
+
+/// Rows that follow the prompt row, up to the first empty row.
+fn list_after(rows: &[String], prompt: usize) -> Vec<&str> {
+    rows[prompt + 1..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|row| !row.is_empty())
+        .collect()
+}
+
+/// Asserts that the cursor is on `row`, `column`.
+fn assert_cursor(session: &ShellSession, row: usize, column: u16) {
+    assert_eq!(
+        session.cursor(),
+        (u16::try_from(row).unwrap(), column),
+        "unexpected cursor position, screen:\n{}",
+        session.screen_text()
+    );
+}
+
+#[test]
+fn bash_list_rows_follow_the_configuration_without_reinit() {
+    require_bash4!();
+    let history: String = (1..=12).map(|i| format!("git entry{i:02}\n")).collect();
+    let options = ShellOptions::bash()
+        .history(".bash_history", history)
+        .config("max_suggestions = 2\n")
+        .window_size(10, 80);
+    let mut session = start_with(options, "");
+    let config = session.home().join(".config/rrsreadline/config.toml");
+
+    // Start at the bottom of the terminal.
+    session.send(b"for i in $(seq 1 12); do echo row$i; done\r");
+    session.wait_for_screen("output to fill the screen", DEFAULT_TIMEOUT, |rows| {
+        rows.get(8).is_some_and(|row| row == "row12") && rows.get(9).is_some_and(|row| row == "$")
+    });
+    session.settle();
+
+    session.send(b"git");
+    let rows = wait_for_list(&mut session, "git", &["git entry12", "git entry11"]);
+    let prompt = prompt_row(&rows, "git").unwrap();
+    assert_eq!(
+        list_after(&rows, prompt),
+        ["  git entry12", "  git entry11"],
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    assert_eq!(rows[prompt - 1], "row12", "screen:\n{}", rows.join("\n"));
+    assert_cursor(&session, prompt, 5);
+    session.send_and_settle(b"\x03");
+
+    // A larger limit applies from the next lookup, without evaluating the
+    // integration again; the list is limited to the rows below the line.
+    std::fs::write(&config, "max_suggestions = 50\n").unwrap();
+    session.send(b"git");
+    let rows = session.wait_for_screen("a list as tall as the screen", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "git").is_some_and(|prompt| {
+            prompt == 0 && list_after(rows, prompt).len() == 9 && rows[9] == "  git entry04"
+        })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    assert_eq!(rows[1], "  git entry12", "screen:\n{}", rows.join("\n"));
+    assert_cursor(&session, 0, 5);
+    session.send_and_settle(b"\x03");
+
+    // A smaller one leaves no stale rows behind.
+    std::fs::write(&config, "max_suggestions = 3\n").unwrap();
+    session.send(b"git");
+    let rows = session.wait_for_screen("a three-row list", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "git").is_some_and(|prompt| {
+            list_after(rows, prompt) == ["  git entry12", "  git entry11", "  git entry10"]
+        })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    let prompt = prompt_row(&rows, "git").unwrap();
+    assert!(
+        rows[prompt + 4..].iter().all(String::is_empty),
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    assert_cursor(&session, prompt, 5);
+
+    session.send(b"\x03");
+}
+
+#[test]
+fn bash_scrolls_the_list_to_keep_the_highlight_visible() {
+    require_bash4!();
+    let history: String = (0..10)
+        .map(|i| format!("echo RRS_SCROLL_{i:02}\n"))
+        .collect();
+    let options = ShellOptions::bash()
+        .history(".bash_history", history)
+        .window_size(6, 80);
+    let mut session = start_with(options, "");
+    let entries = |range: std::ops::RangeInclusive<usize>, selected: Option<usize>| {
+        range
+            .rev()
+            .map(|i| {
+                let marker = if Some(i) == selected { "❯ " } else { "  " };
+                format!("{marker}echo RRS_SCROLL_{i:02}")
+            })
+            .collect::<Vec<_>>()
+    };
+    let expect = |session: &mut ShellSession, line: &str, rows: Vec<String>| {
+        let screen = session.wait_for_screen(
+            &format!("the list window {rows:?}"),
+            DEFAULT_TIMEOUT,
+            |screen| {
+                prompt_row(screen, line).is_some_and(|prompt| list_after(screen, prompt) == rows)
+            },
+        );
+        session.settle();
+        assert_eq!(screen, session.screen());
+    };
+
+    // Ten suggestions, five rows below the line: the newest five are shown.
+    session.send(b"echo RRS_SCROLL");
+    expect(&mut session, "echo RRS_SCROLL", entries(5..=9, None));
+
+    // Up wraps to the oldest entry and the window follows it.
+    session.send(b"\x1b[A");
+    expect(&mut session, "echo RRS_SCROLL_00", entries(0..=4, Some(0)));
+
+    // Down wraps back to the newest one.
+    session.send(b"\x1b[B");
+    expect(&mut session, "echo RRS_SCROLL_09", entries(5..=9, Some(9)));
+
+    // Moving past the last visible row scrolls by one.
+    for _ in 0..4 {
+        session.send_and_settle(b"\x1b[B");
+    }
+    expect(&mut session, "echo RRS_SCROLL_05", entries(5..=9, Some(5)));
+    session.send(b"\x1b[B");
+    expect(&mut session, "echo RRS_SCROLL_04", entries(4..=8, Some(4)));
+
+    session.send(b"\x03");
+}
+
+#[test]
+fn bash_fits_wide_characters_in_a_narrow_window() {
+    require_bash4!();
+    let long = format!("echo 漢字 {}", "東京都庁".repeat(6));
+    let options = ShellOptions::bash()
+        .history(".bash_history", format!("echo 漢字テスト\n{long}\n"))
+        .window_size(12, 40);
+    let mut session = start_with(options, "");
+
+    // Every row of the list fits in 39 columns: the long entry is cut by
+    // display width (2 columns per character), not by character count.
+    let truncated = "echo 漢字 東京都庁東京都庁東京都庁東…";
+    session.send("echo 漢".as_bytes());
+    let rows = session.wait_for_screen("the list for wide characters", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "echo 漢").is_some_and(|prompt| {
+            list_after(rows, prompt) == [format!("  {truncated}"), "  echo 漢字テスト".to_owned()]
+        })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    let prompt = prompt_row(&rows, "echo 漢").unwrap();
+    for row in &rows {
+        assert!(row.width() < 40, "row too wide: {row:?}");
+    }
+    assert!(
+        rows[prompt + 3..].iter().all(String::is_empty),
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    assert_cursor(&session, prompt, 9);
+
+    // Previewing the long entry wraps the line over two rows (Readline moves
+    // the wide character that does not fit to the next row); the list
+    // starts right below it.
+    session.send(b"\x1b[B");
+    let line = format!("$ {long}");
+    let expected = [format!("❯ {truncated}"), "  echo 漢字テスト".to_owned()];
+    let rows = session.wait_for_screen("the wrapped preview", DEFAULT_TIMEOUT, |rows| {
+        rows.iter()
+            .position(|row| row.starts_with("$ echo 漢字 東京"))
+            .is_some_and(|first| {
+                format!("{}{}", rows[first], rows[first + 1]) == line
+                    && list_after(rows, first + 1) == expected
+            })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    let first = rows.iter().position(|row| row.starts_with("$ ")).unwrap();
+    assert!(
+        rows[first].width() <= 40 && rows[first + 4..].iter().all(String::is_empty),
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    assert_cursor(&session, first + 1, 20);
+
+    session.send(b"\x03");
+}
+
+#[test]
+fn bash_suggests_with_fuzzy_matching() {
+    require_bash4!();
+    let history = "git checkout main\necho RRS_UNRELATED\n";
+    let mut session = start_bash(history, Some("matching = \"fuzzy\"\n"), "");
+
+    session.send(b"gco");
+    let rows = wait_for_list(&mut session, "gco", &["git checkout main"]);
+    assert!(
+        !shown_elsewhere(&rows, "RRS_UNRELATED", None),
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    session.send_and_settle(b"\x1b[B");
+    session.send(b"\r");
+    session.wait_for_screen("the accepted fuzzy match", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "git checkout main")
+            .is_some_and(|prompt| row_after(rows, prompt) == Some(""))
+    });
+
+    session.send(b"\x03");
+}
+
+#[test]
+fn bash_redraws_the_list_for_the_new_width_after_a_resize() {
+    require_bash4!();
+    let long = format!("echo RRS_RESIZE {}", "x".repeat(100));
+    let options = ShellOptions::bash()
+        .history(".bash_history", format!("{long}\necho RRS_RESIZE short\n"))
+        .window_size(12, 80);
+    let mut session = start_with(options, "");
+    // Narrow the terminal while the line is being edited. Without job
+    // control the background `stty` may change the terminal size.
+    session.run_setup(
+        "set +m; (sleep 1; stty cols 40 </dev/tty) & true",
+        DEFAULT_TIMEOUT,
+    );
+
+    session.send(b"echo RRS_RESIZE");
+    wait_for_list(&mut session, "echo RRS_RESIZE", &["echo RRS_RESIZE short"]);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    session.settle();
+
+    // Moving through the list renders the same suggestions for 40 columns.
+    // (The emulator keeps 80 columns, so a wider row would be visible.)
+    session.send(b"\x1b[B");
+    let narrow = format!("  {}…", &long[..36]);
+    let rows = session.wait_for_screen("the list for 40 columns", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "echo RRS_RESIZE short").is_some_and(|prompt| {
+            list_after(rows, prompt) == ["❯ echo RRS_RESIZE short", narrow.as_str()]
+        })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+
+    session.send(b"\x03");
+}
+
+#[test]
+fn bash_accepts_and_runs_a_multi_line_command() {
+    require_bash4!();
+    // Bash history files do not keep multi-line entries apart yet, so the
+    // suggestions come from a Fish history through a wrapper that receives
+    // the adapter's arguments: `suggest --shell bash --history-file FILE`
+    // followed by the protocol options and the query.
+    let binary = env!("CARGO_BIN_EXE_rrsreadline");
+    let wrapper = format!(
+        "#!/bin/sh\nshift 5\nexec {} suggest --shell fish --history-file \"$HOME/multi_history\" \"$@\"\n",
+        shell_single_quote(binary)
+    );
+    let multi_history = "- cmd: for i in 1 2; do\\n  echo RRS_ML_$i\\ndone\n  when: 1700000000\n\
+                         - cmd: echo RRS_ML_single\n  when: 1700000001\n";
+    let options = ShellOptions::bash()
+        .history(".bash_history", "")
+        .file("multi_history", multi_history)
+        .file("rrs-multi", wrapper);
+    let mut session = start_with(options, "chmod +x ~/rrs-multi\n");
+    session.run_setup("_RRSREADLINE_BIN=~/rrs-multi", DEFAULT_TIMEOUT);
+
+    // The list shows the command on one row.
+    let display = "for i in 1 2; do ↵   echo RRS_ML_$i ↵ done";
+    session.send(b"for");
+    let rows = session.wait_for_screen("the one-row multi-line entry", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "for")
+            .is_some_and(|prompt| list_after(rows, prompt) == [format!("  {display}")])
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+
+    // The preview holds the real command, one row per line.
+    session.send(b"\x1b[B");
+    let rows = session.wait_for_screen("the multi-line preview", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "for i in 1 2; do").is_some_and(|prompt| {
+            list_after(rows, prompt)
+                == ["  echo RRS_ML_$i", "done", format!("❯ {display}").as_str()]
+        })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    let prompt = prompt_row(&rows, "for i in 1 2; do").unwrap();
+    assert_cursor(&session, prompt + 2, 4);
+
+    // Enter accepts it without running it.
+    session.send(b"\r");
+    let rows =
+        session.wait_for_screen("the accepted multi-line command", DEFAULT_TIMEOUT, |rows| {
+            prompt_row(rows, "for i in 1 2; do").is_some_and(|prompt| {
+                list_after(rows, prompt) == ["  echo RRS_ML_$i", "done"]
+                    && !rows.iter().any(|row| row.contains('↵'))
+            })
+        });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    assert_cursor(&session, prompt + 2, 4);
+
+    // Enter again runs the loop; nothing of the list is left.
+    session.send(b"\r");
+    let rows = session.wait_for_screen("the loop output", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "for i in 1 2; do").is_some_and(|prompt| {
+            list_after(rows, prompt) == ["  echo RRS_ML_$i", "done", "RRS_ML_1", "RRS_ML_2", "$"]
+        })
+    });
+    session.settle();
+    assert_eq!(rows, session.screen());
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains('↵') || row.contains('❯')),
+        "screen:\n{}",
+        rows.join("\n")
+    );
+
+    session.send(b"\x03");
+}
+
+const VI_HISTORY: &str = "echo RRS_VI_ONE\necho RRS_VI_TWO\necho RRS_VI_THREE\n";
+
+/// Exercises the list in vi-insert mode and native history in vi-command
+/// mode. Native history holds exactly [`VI_HISTORY`].
+fn exercise_vi_mode(session: &mut ShellSession) {
+    session.send(b"echo RRS_VI");
+    wait_for_list(
+        session,
+        "echo RRS_VI",
+        &["echo RRS_VI_THREE", "echo RRS_VI_TWO", "echo RRS_VI_ONE"],
+    );
+
+    // Down previews, Enter accepts without running.
+    session.send_and_settle(b"\x1b[B");
+    session.send(b"\r");
+    session.wait_for_screen("Enter to accept in vi-insert", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "echo RRS_VI_THREE")
+            .is_some_and(|prompt| !shown_elsewhere(rows, "RRS_VI", Some(prompt)))
+    });
+    session.settle();
+
+    // Escape switches to vi-command mode: `x` deletes the character under
+    // the cursor instead of being inserted.
+    session.send_and_settle(b"\x1b");
+    session.send(b"x");
+    session.wait_for_screen("`x` in vi-command mode", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "echo RRS_VI_THRE")
+            .is_some_and(|prompt| !shown_elsewhere(rows, "RRS_VI", Some(prompt)))
+    });
+    session.settle();
+
+    // k, Up and j run native history in vi-command mode.
+    for (keys, line) in [
+        (&b"k"[..], "echo RRS_VI_THREE"),
+        (b"k", "echo RRS_VI_TWO"),
+        (b"\x1b[A", "echo RRS_VI_ONE"),
+        (b"j", "echo RRS_VI_TWO"),
+    ] {
+        session.send(keys);
+        session.wait_for_screen(
+            &format!("native history to show {line:?}"),
+            DEFAULT_TIMEOUT,
+            |rows| {
+                prompt_row(rows, line).is_some_and(|prompt| {
+                    !shown_elsewhere(rows, "RRS_VI", Some(prompt))
+                        && !rows.iter().any(|row| row.contains('❯'))
+                })
+            },
+        );
+        session.settle();
+    }
+
+    // Back in vi-insert mode, typing brings the list back.
+    session.send(b"cc");
+    session.wait_for_screen("an empty line", DEFAULT_TIMEOUT, |rows| {
+        rows.last().is_some_and(String::is_empty) && prompt_row(rows, "").is_some()
+    });
+    session.settle();
+    session.send(b"echo RRS_VI_O");
+    wait_for_list(session, "echo RRS_VI_O", &["echo RRS_VI_ONE"]);
+
+    // Escape hides the list; `A` appends and typing shows it again.
+    session.send_and_settle(b"\x1b");
+    assert!(
+        !shown_elsewhere(&session.screen(), "RRS_VI_ONE", None),
+        "expected Escape to hide the list, screen:\n{}",
+        session.screen_text()
+    );
+    session.send(b"AN");
+    wait_for_list(session, "echo RRS_VI_ON", &["echo RRS_VI_ONE"]);
+
+    // Enter runs the line with no list left.
+    session.send(b"\r");
+    session.wait_for_screen("the command output", DEFAULT_TIMEOUT, |rows| {
+        prompt_row(rows, "echo RRS_VI_ON").is_some_and(|prompt| {
+            list_after(rows, prompt) == ["RRS_VI_ON", "$"]
+                && !rows.iter().any(|row| row.contains("RRS_VI_ONE"))
+        })
+    });
+}
+
+#[test]
+fn bash_supports_vi_mode_enabled_before_the_integration() {
+    require_bash4!();
+    let mut session = start_bash(VI_HISTORY, None, "set -o vi\n");
+    session.run_setup("history -c; history -r ~/.bash_history", DEFAULT_TIMEOUT);
+    exercise_vi_mode(&mut session);
+    session.send(b"\x03");
+}
+
+#[test]
+fn bash_supports_vi_mode_enabled_after_the_integration() {
+    require_bash4!();
+    let mut session = start_bash(VI_HISTORY, None, "");
+    session.run_setup(
+        "set -o vi; history -c; history -r ~/.bash_history",
+        DEFAULT_TIMEOUT,
+    );
+    exercise_vi_mode(&mut session);
+
+    // Back to emacs mode, everything still works.
+    session.run_setup("set -o emacs", DEFAULT_TIMEOUT);
+    session.send(b"echo RRS_VI");
+    wait_for_list(&mut session, "echo RRS_VI", &["echo RRS_VI_THREE"]);
+    session.send_and_settle(b"\x1b");
+    assert!(
+        prompt_row(&session.screen(), "echo RRS_VI").is_some()
+            && !shown_elsewhere(&session.screen(), "RRS_VI_THREE", None),
+        "screen:\n{}",
+        session.screen_text()
+    );
 
     session.send(b"\x03");
 }
