@@ -44,6 +44,7 @@ impl FakeHome {
         command
             .env("HOME", &self.path)
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("LANG", "en_US.UTF-8")
             .env_remove("LC_ALL")
             .env_remove("LC_CTYPE")
@@ -168,9 +169,15 @@ fn unreadable_history_is_an_error() {
 #[test]
 fn unknown_shell_is_a_usage_error() {
     let home = FakeHome::new();
-    let output = home.run(&["suggest", "--shell", "fish", "git"]);
+    let output = home.run(&["suggest", "--shell", "tcsh", "git"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("unsupported shell `fish`"));
+    assert!(stderr(&output).contains("unsupported shell `tcsh`"));
+    assert_eq!(stdout(&output), "");
+
+    // Fish history can be read, but there is no fish integration yet.
+    let output = home.run(&["init", "fish"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("fish"));
     assert_eq!(stdout(&output), "");
 }
 
@@ -191,7 +198,7 @@ fn config_is_read_from_xdg_config_home_and_is_lenient() {
     home.config("max_suggestions = 2\n");
     home.write(
         "xdg/rrsreadline/config.toml",
-        "max_suggestions = 1\nmatching = \"fuzzy\"\n",
+        "max_suggestions = 1\nmatching = \"regex\"\n",
     );
 
     let output = home.run(&["suggest", "git"]);
@@ -255,6 +262,294 @@ fn help_documents_the_commands() {
     let output = home.run(&["--help"]);
     assert!(output.status.success());
     let text = stdout(&output);
-    assert!(text.contains("suggest [--shell zsh|bash] [--history-file PATH] [--] <query...>"));
-    assert!(text.contains("doctor [--shell zsh|bash] [--history-file PATH]"));
+    assert!(text.contains(
+        "suggest [--shell zsh|bash|fish] [--history-file PATH] [--null] [--display-width N] [--] <query...>"
+    ));
+    assert!(text.contains("doctor [--shell zsh|bash|fish] [--history-file PATH]"));
+    assert!(text.contains("--null"));
+    assert!(text.contains("--display-width N"));
+}
+
+/// Splits `--null` output into records, checking that every record is
+/// terminated.
+fn null_records(output: &Output) -> Vec<String> {
+    let text = stdout(output);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let body = text.strip_suffix('\0').expect("NUL-terminated output");
+    body.split('\0').map(str::to_owned).collect()
+}
+
+const MULTILINE_HISTORY: &str =
+    ": 1:0;for i in 1 2; do\\\n  echo $i\\\ndone\n: 2:0;for x in a; do :; done\n: 3:0;ls\n";
+
+#[test]
+fn legacy_forms_are_unchanged() {
+    let home = FakeHome::new();
+    home.write(".zsh_history", MULTILINE_HISTORY);
+    for args in [
+        &["suggest", "for"][..],
+        &["suggest", "--shell", "zsh", "for"],
+        &[
+            "suggest",
+            "--shell",
+            "zsh",
+            "--history-file",
+            "",
+            "--",
+            "for",
+        ],
+    ] {
+        let output = home.run(args);
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(stdout(&output), "for x in a; do :; done\n", "{args:?}");
+    }
+}
+
+#[test]
+fn null_mode_includes_multiline_entries() {
+    let home = FakeHome::new();
+    home.write(".zsh_history", MULTILINE_HISTORY);
+    let output = home.run(&["suggest", "--null", "--", "for"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        null_records(&output),
+        vec![
+            "for x in a; do :; done",
+            "for i in 1 2; do\n  echo $i\ndone"
+        ]
+    );
+    // The limit applies to what is printed.
+    home.config("max_suggestions = 1\n");
+    let output = home.run(&["suggest", "--null", "--", "echo"]);
+    assert_eq!(stdout(&output), "");
+    home.config("max_suggestions = 1\nmatching = \"contains\"\n");
+    let output = home.run(&["suggest", "--null", "--", "echo"]);
+    assert_eq!(
+        null_records(&output),
+        vec!["for i in 1 2; do\n  echo $i\ndone"]
+    );
+}
+
+#[test]
+fn display_width_appends_a_terminal_safe_rendering() {
+    let home = FakeHome::new();
+    home.write(
+        ".zsh_history",
+        "echo 漢字 and more\nprintf 'a\tb'\necho ñandú\n",
+    );
+    let output = home.run(&["suggest", "--display-width", "10", "--", "e"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "echo ñandú\x1fecho ñandú\necho 漢字 and more\x1fecho 漢字…\n"
+    );
+    let output = home.run(&["suggest", "--display-width=7", "--", "printf"]);
+    assert_eq!(stdout(&output), "printf 'a\tb'\x1fprintf…\n");
+    let output = home.run(&["suggest", "--display-width", "40", "printf"]);
+    assert_eq!(stdout(&output), "printf 'a\tb'\x1fprintf 'a b'\n");
+}
+
+#[test]
+fn display_width_with_null_renders_newlines() {
+    let home = FakeHome::new();
+    home.write(".zsh_history", MULTILINE_HISTORY);
+    let output = home.run(&["suggest", "--null", "--display-width", "80", "--", "for"]);
+    assert_eq!(
+        null_records(&output),
+        vec![
+            "for x in a; do :; done\x1ffor x in a; do :; done",
+            "for i in 1 2; do\n  echo $i\ndone\x1ffor i in 1 2; do ↵   echo $i ↵ done",
+        ]
+    );
+    // Without --null, multi-line entries are still skipped.
+    let output = home.run(&["suggest", "--display-width", "80", "--", "for"]);
+    assert_eq!(
+        stdout(&output),
+        "for x in a; do :; done\x1ffor x in a; do :; done\n"
+    );
+}
+
+#[test]
+fn display_uses_ascii_replacements_outside_utf8_locales() {
+    let home = FakeHome::new();
+    home.write(".zsh_history", MULTILINE_HISTORY);
+    let output = home
+        .command(&["suggest", "--null", "--display-width", "20", "--", "for i"])
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run rrsreadline");
+    assert_eq!(
+        null_records(&output),
+        vec!["for i in 1 2; do\n  echo $i\ndone\x1ffor i in 1 2; do ..."]
+    );
+    let output = home
+        .command(&["suggest", "--null", "--display-width", "80", "--", "for i"])
+        .env("LANG", "C")
+        .output()
+        .expect("run rrsreadline");
+    assert_eq!(
+        null_records(&output),
+        vec!["for i in 1 2; do\n  echo $i\ndone\x1ffor i in 1 2; do \\n   echo $i \\n done"]
+    );
+}
+
+#[test]
+fn unrepresentable_entries_are_skipped() {
+    let home = FakeHome::new();
+    // NUL is stored metafied by Zsh (Meta, 0x20); 0x1F is a plain byte.
+    home.write(
+        ".zsh_history",
+        b"echo ok\necho a\x83\x20b\necho unit\x1fsep\n".as_slice(),
+    );
+    let output = home.run(&["suggest", "echo"]);
+    assert_eq!(stdout(&output), "echo ok\n");
+    let output = home.run(&["suggest", "--display-width", "20", "echo"]);
+    assert_eq!(stdout(&output), "echo ok\x1fecho ok\n");
+    let output = home.run(&["suggest", "--null", "echo"]);
+    assert_eq!(null_records(&output), vec!["echo ok"]);
+}
+
+#[test]
+fn invalid_protocol_flags_are_usage_errors() {
+    let home = FakeHome::new();
+    for args in [
+        &["suggest", "--display-width", "0", "git"][..],
+        &["suggest", "--display-width", "wide", "git"],
+        &["suggest", "--display-width"],
+        &["suggest", "--null=yes", "git"],
+        &["doctor", "--null"],
+    ] {
+        let output = home.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+    }
+}
+
+const FISH_HISTORY: &str = "- cmd: git status\n  when: 1700000000\n- cmd: echo 'a\\nb' \\\\ c\n  when: 1700000001\n  paths:\n    - /tmp\nnot a record\n- cmd: git log\n  when: 1700000002\n";
+
+#[test]
+fn fish_history_is_supported() {
+    let home = FakeHome::new();
+    let path = home.write("fish/custom_history", FISH_HISTORY);
+    let path = path.to_str().expect("UTF-8 path");
+    let output = home.run(&[
+        "suggest",
+        "--shell",
+        "fish",
+        "--history-file",
+        path,
+        "--",
+        "git",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "git log\ngit status\n");
+    // `\n` and `\\` are unescaped: a multi-line command with a backslash.
+    let output = home.run(&[
+        "suggest",
+        "--shell",
+        "fish",
+        "--history-file",
+        path,
+        "--null",
+        "--",
+        "echo",
+    ]);
+    assert_eq!(null_records(&output), vec!["echo 'a\nb' \\ c"]);
+    let output = home.run(&["suggest", "--shell", "fish", "--history-file", path, "echo"]);
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn fish_default_history_follows_xdg_data_home() {
+    let home = FakeHome::new();
+    home.write(".local/share/fish/fish_history", "- cmd: echo fallback\n");
+    home.write("data/fish/fish_history", "- cmd: echo xdg\n");
+    let output = home.run(&["suggest", "--shell", "fish", "echo"]);
+    assert_eq!(stdout(&output), "echo fallback\n");
+    let output = home
+        .command(&["suggest", "--shell", "fish", "echo"])
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .output()
+        .expect("run rrsreadline");
+    assert_eq!(stdout(&output), "echo xdg\n");
+}
+
+#[test]
+fn doctor_supports_fish() {
+    let home = FakeHome::new();
+    home.write(".local/share/fish/fish_history", FISH_HISTORY);
+    let output = home.run(&["doctor", "--shell", "fish"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("shell: fish (from --shell)"), "{text}");
+    assert!(text.contains(".local/share/fish/fish_history"), "{text}");
+    assert!(text.contains("3 entries"), "{text}");
+    assert!(text.contains("1 multi-line entries"), "{text}");
+
+    let output = home
+        .command(&["doctor"])
+        .env("SHELL", "/opt/homebrew/bin/fish")
+        .output()
+        .expect("run rrsreadline");
+    let text = stdout(&output);
+    assert!(text.contains("shell: fish (from $SHELL)"), "{text}");
+    assert!(text.contains("status: ok"), "{text}");
+}
+
+#[test]
+fn fuzzy_matching_is_configurable() {
+    let home = FakeHome::new();
+    home.write(
+        ".zsh_history",
+        "git status\ngit stash\ngrep -rn gs\ncargo test\n",
+    );
+    home.config("matching = \"fuzzy\"\n");
+    let output = home.run(&["suggest", "gst"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // Word-start matches rank first (newest first among equals); "cargo test"
+    // matches g, s, t mid-word and ranks last although it is the newest.
+    assert_eq!(stdout(&output), "git stash\ngit status\ncargo test\n");
+    let output = home.run(&["doctor", "--shell", "zsh"]);
+    assert!(stdout(&output).contains("matching = fuzzy"));
+}
+
+#[test]
+fn long_histories_are_read_backwards_in_chunks() {
+    // Large enough to need several chunks, with multi-line entries and
+    // metafied bytes that may straddle chunk boundaries.
+    let home = FakeHome::new();
+    let mut file = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..40_000 {
+        let command = match index % 7 {
+            0 => format!("cmd {index} first\nsecond {index}"),
+            3 => format!("cmd {index} \u{0103}"),
+            _ => format!("cmd {index}"),
+        };
+        let stored = format!(": {index}:0;{}\n", command.replace('\n', "\\\n"));
+        for byte in stored.bytes() {
+            // Zsh metafies NUL and 0x83..=0xA2: Meta, then the byte ^ 0x20.
+            if byte == 0 || (0x83..=0xa2).contains(&byte) {
+                file.extend_from_slice(&[0x83, byte ^ 0x20]);
+            } else {
+                file.push(byte);
+            }
+        }
+        expected.push(command);
+    }
+    expected.reverse();
+    home.write(".zsh_history", &file);
+    home.config("max_suggestions = 100000\n");
+    let output = home.run(&["suggest", "--null", "--", "cmd"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let records = null_records(&output);
+    assert_eq!(records.len(), expected.len());
+    assert_eq!(records, expected);
+
+    home.config("max_suggestions = 3\n");
+    let output = home.run(&["suggest", "--", "cmd"]);
+    // 39998 is multi-line, so the line protocol skips it.
+    assert_eq!(stdout(&output), "cmd 39999\ncmd 39997\ncmd 39996\n");
 }

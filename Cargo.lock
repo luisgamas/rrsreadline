@@ -103,6 +103,7 @@ dependencies = [
  "nix",
  "serde",
  "toml",
+ "unicode-width",
  "vt100",
 ]
 

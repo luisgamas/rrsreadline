@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 pub enum Shell {
     Zsh,
     Bash,
+    Fish,
 }
 
 impl Shell {
@@ -27,6 +28,7 @@ impl Shell {
         match value {
             "zsh" => Some(Self::Zsh),
             "bash" => Some(Self::Bash),
+            "fish" => Some(Self::Fish),
             _ => None,
         }
     }
@@ -35,6 +37,7 @@ impl Shell {
         match self {
             Self::Zsh => "zsh",
             Self::Bash => "bash",
+            Self::Fish => "fish",
         }
     }
 
@@ -42,15 +45,27 @@ impl Shell {
         match self {
             Self::Zsh => HistoryFormat::Zsh,
             Self::Bash => HistoryFormat::Bash,
+            Self::Fish => HistoryFormat::Fish,
         }
     }
 
     /// History file used when neither the configuration nor the shell
-    /// integration provides one.
-    pub fn default_history_file(self) -> &'static str {
+    /// integration provides one: `~/.zsh_history`, `~/.bash_history`, or
+    /// `$XDG_DATA_HOME/fish/fish_history` (falling back to
+    /// `~/.local/share/fish/fish_history` when `XDG_DATA_HOME` is unset or
+    /// relative).
+    pub fn default_history_file(self, environment: &Environment) -> String {
         match self {
-            Self::Zsh => "~/.zsh_history",
-            Self::Bash => "~/.bash_history",
+            Self::Zsh => "~/.zsh_history".to_owned(),
+            Self::Bash => "~/.bash_history".to_owned(),
+            Self::Fish => match environment.xdg_data_home() {
+                Some(data) => data
+                    .join("fish")
+                    .join("fish_history")
+                    .to_string_lossy()
+                    .into_owned(),
+                None => "~/.local/share/fish/fish_history".to_owned(),
+            },
         }
     }
 }
@@ -195,6 +210,7 @@ fn syntax_error_message(contents: &str, error: &toml::de::Error) -> String {
 pub struct Environment {
     pub home: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
+    pub xdg_data_home: Option<PathBuf>,
 }
 
 impl Environment {
@@ -207,7 +223,16 @@ impl Environment {
         Self {
             home: path("HOME"),
             xdg_config_home: path("XDG_CONFIG_HOME"),
+            xdg_data_home: path("XDG_DATA_HOME"),
         }
+    }
+
+    /// `XDG_DATA_HOME`, unless it is relative (ignored, as required by the
+    /// XDG Base Directory specification).
+    pub fn xdg_data_home(&self) -> Option<&Path> {
+        self.xdg_data_home
+            .as_deref()
+            .filter(|data| data.is_absolute())
     }
 
     /// Candidate configuration files, in order of preference:
@@ -378,7 +403,7 @@ pub fn resolve_history(
         (path.to_owned(), HistorySource::CommandLine)
     } else {
         (
-            shell.default_history_file().to_owned(),
+            shell.default_history_file(environment),
             HistorySource::Default,
         )
     };
@@ -397,6 +422,7 @@ mod tests {
         Environment {
             home: Some(PathBuf::from("/home/me")),
             xdg_config_home: None,
+            xdg_data_home: None,
         }
     }
 
@@ -507,6 +533,7 @@ mod tests {
         let env = Environment {
             home: Some(root.join("home")),
             xdg_config_home: Some(root.join("xdg")),
+            xdg_data_home: None,
         };
         let xdg_file = root.join("xdg/rrsreadline/config.toml");
         let home_file = root.join("home/.config/rrsreadline/config.toml");
@@ -590,8 +617,10 @@ mod tests {
     fn parses_shell_names() {
         assert_eq!(Shell::parse("zsh"), Some(Shell::Zsh));
         assert_eq!(Shell::parse("bash"), Some(Shell::Bash));
-        assert_eq!(Shell::parse("fish"), None);
+        assert_eq!(Shell::parse("fish"), Some(Shell::Fish));
+        assert_eq!(Shell::parse("tcsh"), None);
         assert_eq!(Shell::Bash.history_format(), HistoryFormat::Bash);
+        assert_eq!(Shell::Fish.history_format(), HistoryFormat::Fish);
     }
 
     #[test]
@@ -600,5 +629,37 @@ mod tests {
         assert_eq!(config.matching, MatchingMode::Fuzzy);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(MatchingMode::Fuzzy.name(), "fuzzy");
+    }
+
+    #[test]
+    fn fish_history_defaults_to_xdg_data_home() {
+        let env = environment();
+        let location = resolve_history(&Config::default(), None, Shell::Fish, &env);
+        assert_eq!(location.source, HistorySource::Default);
+        assert_eq!(
+            location.path(),
+            Some(Path::new("/home/me/.local/share/fish/fish_history"))
+        );
+
+        let xdg = Environment {
+            xdg_data_home: Some(PathBuf::from("/data")),
+            ..environment()
+        };
+        let location = resolve_history(&Config::default(), None, Shell::Fish, &xdg);
+        assert_eq!(location.path(), Some(Path::new("/data/fish/fish_history")));
+
+        let relative = Environment {
+            xdg_data_home: Some(PathBuf::from("data")),
+            ..environment()
+        };
+        let location = resolve_history(&Config::default(), None, Shell::Fish, &relative);
+        assert_eq!(
+            location.path(),
+            Some(Path::new("/home/me/.local/share/fish/fish_history"))
+        );
+
+        // An explicit path (the integration's) still wins.
+        let location = resolve_history(&Config::default(), Some("/h"), Shell::Fish, &xdg);
+        assert_eq!(location.path(), Some(Path::new("/h")));
     }
 }
