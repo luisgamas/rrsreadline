@@ -3,13 +3,14 @@ use rrsreadline::display;
 use rrsreadline::history;
 use rrsreadline::matching::Matcher;
 use rrsreadline::shell::bash;
+use rrsreadline::shell::fish;
 use rrsreadline::shell::zsh;
 use std::io::{self, Write};
 use std::process;
 
 const USAGE: &str = "\
 Usage:
-  rrsreadline init <zsh|bash>
+  rrsreadline init <zsh|bash|fish>
   rrsreadline suggest [--shell zsh|bash|fish] [--history-file PATH] [--null] [--display-width N] [--] <query...>
   rrsreadline doctor [--shell zsh|bash|fish] [--history-file PATH]
   rrsreadline --version | --help";
@@ -61,13 +62,8 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "--version" | "-V" => Ok(Command::Version),
         "--help" | "-h" => Ok(Command::Help),
         "init" => match rest {
-            [shell] => match parse_shell(shell)? {
-                Shell::Fish => {
-                    Err("`init` does not support fish yet (expected zsh or bash)".to_owned())
-                }
-                shell => Ok(Command::Init(shell)),
-            },
-            _ => Err("`init` expects exactly one shell: zsh or bash".to_owned()),
+            [shell] => Ok(Command::Init(parse_shell(shell)?)),
+            _ => Err("`init` expects exactly one shell: zsh, bash or fish".to_owned()),
         },
         "suggest" => {
             let (options, query) = parse_options(rest)?;
@@ -158,7 +154,7 @@ fn run(command: Command) -> i32 {
             let loaded = config::load(&Environment::from_process());
             print_text(&bash::generate(&loaded.config))
         }
-        Command::Init(Shell::Fish) => unreachable!("rejected while parsing"),
+        Command::Init(Shell::Fish) => print_text(&fish::generate()),
         Command::Suggest { options, query } => match suggest(&options, &query) {
             Ok(()) => 0,
             Err(message) => {
@@ -707,7 +703,6 @@ mod tests {
                 .unwrap_err()
                 .contains("requires a value")
         );
-        assert!(parse_command(&args(&["init", "fish"])).is_err());
         assert!(parse_command(&args(&["init"])).is_err());
         assert!(parse_command(&args(&[])).is_err());
         assert!(parse_command(&args(&["frobnicate"])).is_err());
@@ -745,6 +740,10 @@ mod tests {
         assert_eq!(
             parse_command(&args(&["init", "bash"])),
             Ok(Command::Init(Shell::Bash))
+        );
+        assert_eq!(
+            parse_command(&args(&["init", "fish"])),
+            Ok(Command::Init(Shell::Fish))
         );
         assert_eq!(parse_command(&args(&["-V"])), Ok(Command::Version));
         assert_eq!(parse_command(&args(&["--help"])), Ok(Command::Help));

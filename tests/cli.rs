@@ -241,11 +241,20 @@ fn unknown_shell_is_a_usage_error() {
     assert!(stderr(&output).contains("unsupported shell `tcsh`"));
     assert_eq!(stdout(&output), "");
 
-    // Fish history can be read, but there is no fish integration yet.
-    let output = home.run(&["init", "fish"]);
+    let output = home.run(&["init", "tcsh"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("fish"));
+    assert!(stderr(&output).contains("unsupported shell `tcsh`"));
     assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn init_prints_a_script_for_every_shell() {
+    let home = FakeHome::new();
+    for shell in ["zsh", "bash", "fish"] {
+        let output = home.run(&["init", shell]);
+        assert_eq!(output.status.code(), Some(0), "init {shell}");
+        assert!(stdout(&output).contains(&format!("rrsreadline init {shell}")));
+    }
 }
 
 #[test]
