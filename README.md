@@ -103,10 +103,45 @@ path to the binary:
 eval "$(/absolute/path/to/rrsreadline/target/release/rrsreadline init zsh)"
 ```
 
-Use Up/Down to navigate the prediction list. Press Escape to hide predictions
-and return Up/Down to native history navigation; press F2 to toggle the list
-without changing the buffer. Tab keeps Zsh's native command, path, and file
-completion. Enter accepts the currently selected line.
+While you type, a list below the prompt shows history suggestions for the
+text before the cursor:
+
+- Up/Down highlight an item (`❯`, or `>` when the locale is not UTF-8). The
+  buffer does not change until you accept the item with Enter or Tab.
+- After accepting, the buffer holds the item, the cursor is at its end and the
+  list disappears. It stays hidden until you edit the line; any edit (typing,
+  Backspace, Delete, ...) shows suggestions for the new text.
+- Enter with nothing highlighted runs the command. The list is erased first,
+  so the output starts on the row right after the prompt, and the next prompt
+  starts without a list. Ctrl-C and Ctrl-G erase it as well.
+- Escape hides the list and returns Up/Down to native history navigation; F2
+  toggles the list without changing the buffer. Tab keeps Zsh's native
+  command, path, and file completion when nothing is highlighted.
+
+The integration requires Zsh 5.3 or newer. Evaluate it near the end of
+`~/.zshrc`, after frameworks and plugins (oh-my-zsh, zsh-autosuggestions,
+prompt themes):
+
+- Its `zle-line-init`, `zle-line-pre-redraw` and `zle-line-finish` hooks are
+  registered with `add-zle-hook-widget`, so hooks from other plugins keep
+  running.
+- No standard widget is redefined. When the list is hidden, Up/Down, Enter and
+  Tab run the widget the key was bound to before (for example oh-my-zsh's
+  `up-line-or-beginning-search`).
+- Keys are bound in the `emacs` and `viins` keymaps, for normal and
+  application cursor mode arrows (`^[[A`/`^[OA`, and terminfo's `kcuu1`/`kcud1`).
+- Suggestions are read from `$HISTFILE` and fetched once per query: moving
+  through the list does not run `rrsreadline` again.
+- Ctrl-C does not run `zle-line-finish`, so a `TRAPINT` function erases the
+  list. An existing `TRAPINT` function keeps running; one defined after the
+  integration replaces it, and a `trap '...' INT` string is left untouched.
+
+Escape is bound in the `emacs` keymap only when it is free. Because Escape also
+starts Alt/Meta key sequences, Zsh waits `KEYTIMEOUT` (0.4 s by default) after
+a lone Escape before hiding the list; rrsreadline does not change
+`KEYTIMEOUT`. Set `RRSREADLINE_BIND_ESCAPE=0` before the `eval` line to leave
+Escape unbound and use F2 instead. In vi insert mode Escape keeps switching to
+command mode, where the list is hidden.
 
 Optional configuration is read from
 `$XDG_CONFIG_HOME/rrsreadline/config.toml` when that file exists, otherwise from
