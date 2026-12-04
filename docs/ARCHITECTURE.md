@@ -256,6 +256,4 @@ que una futura integración propia siga siendo posible.
   caracteres anchos de Asia oriental pueden descuadrar el recorte; Zsh no
   recorta las sugerencias largas.
 - Modo de comandos de vi en Bash.
-- Versión mínima de Bash: el adaptador necesita 4.4, pero ni el script
-  generado ni el instalador (que solo exige Bash 4) lo comprueban.
 - Diseño del adaptador de Fish.

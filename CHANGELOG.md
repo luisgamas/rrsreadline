@@ -52,7 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are fetched once per query, so moving through the list does not rerun the
   binary. An existing `TRAPINT` function is chained. Escape (`emacs` keymap
   only), F2 and Shift-Tab are bound only when they are free.
-- Bash: requires Bash 4.4 or newer (tested with 4.4 to 5.3). With the list
+- Bash: requires Bash 4.4 or newer (tested with 4.4 to 5.3); the generated
+  script and the installer now check for it and older Bash prints a warning
+  instead of loading a broken integration. With the list
   hidden or empty, Up/Down run the Readline command the arrows were bound to
   before, so commands from the current session are available. Keys that arrive
   together and bracketed paste run the binary once. `PROMPT_COMMAND` is

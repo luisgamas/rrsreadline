@@ -190,7 +190,9 @@ switching to command mode, where the list is hidden.
 The Bash adapter requires Bash 4.4 or newer because it uses `bind -x` with
 writable `READLINE_LINE` and `READLINE_POINT` and expands the prompt with
 `${PS1@P}`. It is tested with Bash 4.4, 5.0, 5.1, 5.2 and 5.3; 4.0 to 4.3 are
-untested. The Bash 3.2 shipped with macOS is too old. Install a current Bash
+untested. The Bash 3.2 shipped with macOS is too old: the generated script
+prints a warning and leaves it unchanged, and the installer skips the Bash
+startup file. Install a current Bash
 with Homebrew and use it as your shell:
 
 ```sh
@@ -294,7 +296,7 @@ On Unix systems, `cargo test` also runs Bash and Zsh integration tests in a
 pseudo-terminal and checks the rendered screen with the `vt100` terminal
 emulator. They run with a temporary `HOME` and a UTF-8 locale, independent of
 your own shell configuration. Zsh tests require `zsh` on `PATH`; Bash tests
-are skipped when the `bash` on `PATH` is older than 4.0, so put a Homebrew
+are skipped when the `bash` on `PATH` is older than 4.4, so put a Homebrew
 Bash first on `PATH` on macOS. The shared harness lives in
 `tests/common/mod.rs`.
 
