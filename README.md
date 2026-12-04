@@ -1,6 +1,6 @@
 # rRsReadLine
 
-Rust-based shell history suggestions for Zsh and Bash, with a
+Rust-based shell history suggestions for Zsh, Bash and Fish, with a
 shell-independent core.
 
 The project separates the suggestion engine from shell-specific integrations.
@@ -9,9 +9,16 @@ changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Status
 
-The core engine and the Zsh/ZLE and Bash/Readline integrations are functional
-on macOS and Linux and are covered by pseudo-terminal tests in CI. Windows is
-intentionally deferred because PSReadLine already provides this experience.
+The core engine and the Zsh/ZLE, Bash/Readline and Fish integrations are
+functional on macOS and Linux and are covered by pseudo-terminal tests in CI.
+Windows is intentionally deferred because PSReadLine already provides this
+experience.
+
+The latest release is v0.1.6. Most of what this README describes (the Fish
+adapter, multi-line suggestions, width-aware truncation, scrolling, fuzzy
+matching, static Linux binaries) is on `main` and listed under "Unreleased" in
+the [changelog](CHANGELOG.md). Until the next release, try it with
+[`scripts/try.sh`](#try-it-without-installing) or build it from source.
 
 ## Compatibility
 
@@ -21,9 +28,41 @@ intentionally deferred because PSReadLine already provides this experience.
 | Zsh 5.3+ on macOS and Linux | Supported; tested in CI |
 | Bash 4.4+ on macOS (Homebrew) and Linux | Supported; tested in CI and with Bash 4.4 to 5.3. Bash 4.0 to 4.3 are untested |
 | Bash 3.2 shipped with macOS | Not supported |
-| Prebuilt binaries | macOS x86_64 and arm64; Linux x86_64 and aarch64 (static musl, no glibc dependency) |
 | Fish 4.0+ on macOS and Linux | Supported; tested in CI (fish 4 from Homebrew and the fish-shell/release-4 PPA) and with fish 4.0, 4.3 and 4.9. Fish 3.x is not supported |
+| Prebuilt binaries | macOS x86_64 and arm64; Linux x86_64 and aarch64 (static musl, no glibc dependency) |
 | PowerShell/Windows | Deferred; PSReadLine is the recommended alternative |
+
+## Try it without installing
+
+[`scripts/try.sh`](scripts/try.sh) starts your shell with an rrsreadline build
+inside a temporary sandbox that is deleted on exit. Your startup file is loaded
+without its rrsreadline block (so your prompt and plugins stay), history comes
+from a copy of your history file (or a demo history), and the installed
+binary, your startup files and your real history are never modified. Building
+the checkout needs Rust 1.88 or newer:
+
+```sh
+git clone https://github.com/luisgamas/rrsreadline
+cd rrsreadline
+scripts/try.sh                              # this checkout, in your login shell (Zsh by default)
+scripts/try.sh --history demo               # a demo history: long, accented, CJK and multi-line commands
+scripts/try.sh --shell bash --history demo  # Bash 4.4+ (Homebrew Bash is found automatically on macOS)
+scripts/try.sh --shell fish --history demo  # fish 4.0+
+scripts/try.sh --version v0.1.6             # the last release, to compare in another window
+```
+
+Releases are downloaded for the host, checked against the release's SHA-256
+checksums and cached in `~/.cache/rrsreadline-try/` (v0.1.6 has no Fish
+adapter). When you like the build, `scripts/try.sh --install` copies it over
+`~/.local/bin/rrsreadline` after backing up the current binary, and
+`scripts/try.sh --restore` puts the latest backup back; both ask for
+confirmation and never edit startup files. See `scripts/try.sh --help` for
+`--command`, `--keep` and the environment variables.
+
+To see the changes since v0.1.6 without typing, `scripts/showcase.sh --open`
+runs each scenario in real shells with both binaries and opens a
+side-by-side report of the screens (see
+[Before/after showcase](#beforeafter-showcase)).
 
 ## Goals
 
@@ -31,7 +70,7 @@ intentionally deferred because PSReadLine already provides this experience.
 - Navigate suggestions with the arrow keys.
 - Accept or cancel a suggestion without losing the current buffer.
 - Keep the core independent from any particular shell or operating system.
-- Provide separate adapters for Zsh, Bash and, later, Fish.
+- Provide separate adapters for Zsh, Bash and Fish.
 
 ## Windows scope
 
@@ -59,18 +98,19 @@ Open a new terminal after installation. The installer adds an idempotent,
 marked block (`# >>> rrsreadline initialize >>>`) to `~/.zshrc` for Zsh,
 `~/.bashrc` for Bash on Linux, or `~/.bash_profile` for Bash on macOS. For
 Fish it writes the same block to `~/.config/fish/conf.d/rrsreadline.fish`
-(under `$XDG_CONFIG_HOME` when it is set). It
-creates a `<startup-file>.rrsreadline.bak` backup before the first
-modification and never adds a second integration block (for Fish, also not
-when `config.fish` already loads rrsreadline). If the `bash` on
-`PATH` is older than Bash 4, or `fish` is older than 4.0, the binary is
-installed but the startup file is left unchanged.
+(under `$XDG_CONFIG_HOME` when it is set). It creates a
+`<startup-file>.rrsreadline.bak` backup before the first modification and
+never adds a second integration block (for Fish, also not when `config.fish`
+already loads rrsreadline). If the `bash` on `PATH` is older than Bash 4.4, or
+`fish` is older than 4.0, the binary is installed but the startup file is left
+unchanged.
 
 Installer options:
 
 - `--shell zsh`, `--shell bash` or `--shell fish` when automatic
-  detection is unavailable; `--shell none` or `--no-config` to install only
-  the binary.
+  detection (`--shell auto`, the default) is unavailable; `--shell none` or
+  `--no-config` to install only the binary. `--shell fish` needs a release
+  with the Fish adapter, which v0.1.6 does not have (see [Fish](#fish)).
 - `RRSREADLINE_VERSION=vX.Y.Z` installs a specific release (releases up to
   v0.1.6 only have glibc Linux archives, which the installer picks
   automatically).
@@ -133,16 +173,28 @@ file and delete `~/.local/bin/rrsreadline`.
 
 ## How the suggestion list behaves
 
-Both shells share the same model:
+All three shells share the same model:
 
 - **Typing** shows a list below the prompt with history entries that match the
-  text before the cursor, newest first and without duplicates. An entry equal
-  to the typed text is never suggested.
+  text before the cursor (see `matching` in
+  [Configuration](#configuration)): newest first, or best match first with
+  fuzzy matching, and without duplicates. An entry equal to the typed text is
+  never suggested.
+- **Each row is one terminal line.** Long commands are cut to the terminal
+  width with `…` (wide CJK characters count as two columns), multi-line
+  commands (`for … do … done`) are shown with ` ↵ ` between their lines, tabs
+  as a space and other control characters as `?`. When the locale is not
+  UTF-8, `...` and ` \n ` are used instead.
+- **The list fits the screen.** It only uses the rows below the prompt and the
+  line being edited, and scrolls to keep the highlighted item visible. After
+  the terminal is resized, the list is fetched again for the new width at the
+  next key.
 - **Up/Down** highlight an item (`❯`, or `>` when the locale is not UTF-8).
   The list wraps around.
 - **Enter or Tab** on a highlighted item accepts it into the line **without
-  running it**: the line holds the item, the cursor is at its end and the list
-  disappears. Press Enter again to run it.
+  running it**: the line holds the full command (a multi-line command becomes
+  a multi-line line), the cursor is at its end and the list disappears. Press
+  Enter again to run it.
 - **Editing the line** (typing, Backspace, Delete, ...) brings the list back
   for the new text.
 - **Executing** a line (Enter with nothing highlighted), **Ctrl-C**,
@@ -151,24 +203,30 @@ Both shells share the same model:
   list.
 - **Escape** hides the list. While it is hidden, or when there are no
   suggestions, Up/Down run the native history command the keys were bound to
-  before (for example `up-line-or-beginning-search` in Zsh or
-  `history-search-backward` from `~/.inputrc` in Bash).
+  before (for example `up-line-or-beginning-search` in Zsh,
+  `history-search-backward` from `~/.inputrc` in Bash, or `up-or-search` in
+  Fish).
 - **Tab** with nothing highlighted keeps the shell's native completion.
 - **F2** toggles the list without changing the line (Zsh only).
 
-Suggestions are read from the shell's `$HISTFILE`; rrsreadline never writes to
-it. Multi-line commands are never suggested.
+Suggestions are read from the shell's history file (`$HISTFILE` in Zsh and
+Bash, the session's history file in Fish); rrsreadline never writes to it.
+Multi-line commands are suggested whenever the history file keeps them as one
+entry: always in Zsh and Fish, and in Bash when the history is written with
+timestamps and `lithist` (see [Bash](#bash)).
 
 Differences between the shells:
 
-| | Zsh | Bash |
-| --- | --- | --- |
-| Highlighting an item | The line is unchanged until the item is accepted | The item is previewed in the line; typing or Backspace continues from the text you had typed |
-| F2 | Toggles the list (bound only when free) | Not bound |
-| Ctrl-P/Ctrl-N | Native | Same as Up/Down |
-| Escape | Bound in the `emacs` keymap when free | Bound in the current keymap |
-| vi mode | `viins` is supported; the list is hidden in `vicmd` | Only the current keymap (normally `emacs`) is bound |
-| Long suggestions | Wrapped by ZLE | Truncated to the terminal width; the list is shortened to fit the rows below the prompt |
+| | Zsh | Bash | Fish |
+| --- | --- | --- | --- |
+| Highlighting an item | The line is unchanged until the item is accepted | The item is previewed in the line; typing or Backspace continues from the text you had typed | The line is unchanged until the item is accepted |
+| F2 | Toggles the list (bound only when free) | Not bound | Not bound |
+| Ctrl-P/Ctrl-N | Native | Same as Up/Down where they run `previous-history`/`next-history` | Native |
+| Escape | Bound in the `emacs` keymap when free | Bound in `emacs` and `vi-insert`; in `vi-insert` it then switches to command mode | Escape and other `cancel` keys (Ctrl-G) hide the list, then run their own command |
+| vi mode | `viins` is supported; the list is hidden in `vicmd` | `vi-insert` is supported (`set -o vi` before or after `init`); `vi-command` is unchanged | Insert mode of `fish_vi_key_bindings` and `fish_hybrid_key_bindings`; the list is hidden in normal mode |
+| Prompt height | Estimated from `PS1` with its `%` escapes expanded | Computed from `${PS1@P}` once per prompt | Measured by running `fish_prompt` once per prompt |
+| History file | `$HISTFILE` | `$HISTFILE`; multi-line entries need `HISTTIMEFORMAT` and `lithist` | `$XDG_DATA_HOME/fish/<session>_history` |
+| Shell's own suggestions | Not changed | None | Fish autosuggestions are turned off |
 
 ## Zsh
 
@@ -261,6 +319,20 @@ Details and side effects:
   single kill-ring entry.
 - Non-ASCII input refreshes the list in UTF-8 locales when Readline's
   `convert-meta` is off.
+- Bash writes a multi-line command to the history file as several lines.
+  rrsreadline keeps them together only when the file starts with a timestamp
+  line (`HISTTIMEFORMAT` is set) and `lithist` is on: each entry is then every
+  line up to the next timestamp, as Bash itself reads it back. Without
+  `lithist`, Bash stores the command on one line joined with `;` and it is
+  suggested that way; without timestamps, every line is a separate entry.
+  Like Bash, rrsreadline decides from the first line of the file, so a
+  history file that starts without a timestamp keeps one entry per line. To
+  get multi-line suggestions, add this before the `eval` line:
+
+  ```bash
+  HISTTIMEFORMAT='%F %T '
+  shopt -s cmdhist lithist
+  ```
 - vi mode (`set -o vi`, before or after the `eval` line) is supported: the
   list works in insert mode, and Escape hides it and then switches to command
   mode as usual. The `vi-command` keymap is not changed, so `k`/`j` and
@@ -311,33 +383,54 @@ list itself:
   paste is inserted by fish itself; the list follows at the next key.
 - In fish 4.0.0 to 4.0.8, a fish bug makes the generic binding loop when it
   runs a shell command, so there the printable ASCII keys are wrapped one by
-  one and other characters update the list at the next key.
+  one and other characters update the list at the next key. Bindings that
+  `bind` prints with `\u`/`\X` escapes (private-use keys) are not wrapped,
+  because fish 4.3 and older read them back as the generic binding.
+
+The Fish adapter is not in a release yet: v0.1.6 has no `init fish`. Until the
+next release, build from source or use `scripts/try.sh --shell fish` (and
+`--install`), then add the line from [Manual setup](#manual-setup).
 
 ## Configuration
 
-Configuration is optional and shared by both shells. It is read from
+Configuration is optional and shared by all shells. It is read from
 `$XDG_CONFIG_HOME/rrsreadline/config.toml` when that file exists, otherwise
 from `~/.config/rrsreadline/config.toml`. Every key is optional:
 
 ```toml
-matching = "prefix"        # or "contains", "fuzzy"
+matching = "prefix"        # "prefix", "contains" or "fuzzy"
 max_suggestions = 10
 case_sensitive = false
 # history_file = "~/.zsh_history"
 ```
 
+- `matching`:
+  - `prefix` (default) suggests entries that start with the typed text.
+  - `contains` suggests entries that contain it anywhere.
+  - `fuzzy` suggests entries that contain the typed characters in order (spaces
+    included), best match first: matches at the start of the command or of a
+    word, and consecutive characters, rank higher, and among similar matches
+    the more recent one wins. For example, `gco` finds `git checkout main`.
+- `max_suggestions` is the length of the list; it is also cut to the rows
+  available below the prompt.
+- `case_sensitive` applies to every `matching` mode.
+
 An invalid value falls back to its default instead of discarding the file,
 and unknown keys are ignored; `rrsreadline doctor` reports both. Changes apply
-from the next suggestion lookup.
+from the next suggestion lookup, without evaluating the integration again.
 
 The history file is chosen in this order:
 
 1. `history_file` from the configuration file, if set (`~` is expanded).
-2. The shell's `$HISTFILE`, which the integration passes with
-   `--history-file`.
-3. `~/.zsh_history` or `~/.bash_history`.
+2. The file the integration passes with `--history-file`: `$HISTFILE` in Zsh
+   and Bash; in Fish, the current session's file,
+   `$XDG_DATA_HOME/fish/<session>_history` (`~/.local/share/fish/` when
+   `XDG_DATA_HOME` is unset), where the session is `$fish_history` (`fish` by
+   default).
+3. `~/.zsh_history`, `~/.bash_history` or, for Fish,
+   `$XDG_DATA_HOME/fish/fish_history` (`~/.local/share/fish/fish_history`).
 
-Leave `history_file` unset unless you need to override `$HISTFILE`.
+Leave `history_file` unset unless you need to override the shell's own file.
 
 ## Troubleshooting
 
@@ -349,7 +442,7 @@ when it finds errors. Pass the same history file the integration uses:
 ```sh
 rrsreadline doctor --shell zsh --history-file "$HISTFILE"
 rrsreadline doctor --shell bash --history-file "$HISTFILE"
-rrsreadline doctor --shell fish   # in fish
+rrsreadline doctor --shell fish   # in fish; add --history-file for a $fish_history session
 ```
 
 Common issues:
@@ -357,14 +450,20 @@ Common issues:
 - **No suggestions for recent commands.** The list reads the history file, and
   shells usually write it when they exit. Use `setopt INC_APPEND_HISTORY` (or
   `SHARE_HISTORY`) in Zsh, or add `history -a` to `PROMPT_COMMAND` before the
-  `eval` line in Bash, to make commands available right away.
+  `eval` line in Bash, to make commands available right away. Fish writes its
+  history after every command.
+- **Multi-line commands are missing in Bash.** See the `HISTTIMEFORMAT` and
+  `lithist` settings in [Bash](#bash). The history file must start with a
+  timestamp line; an older file without timestamps keeps one entry per
+  line.
 - **Nothing happens in Bash on macOS.** Check `bash --version`; the system Bash
   3.2 is not supported.
 - **`>` instead of `❯`.** The locale is not UTF-8; `doctor` shows the
   effective `LC_ALL`/`LC_CTYPE`/`LANG`.
 - **Up/Down lost a custom history widget.** rrsreadline falls back to the
   binding that existed when the integration was evaluated, so evaluate it after
-  plugins and key bindings.
+  plugins and key bindings (Fish wraps its bindings again at the next prompt
+  when they change).
 - **Escape feels slow.** See `KEYTIMEOUT` (Zsh) and `keyseq-timeout` (Bash)
   above.
 
@@ -391,27 +490,12 @@ Ubuntu); set `RRSREADLINE_TEST_FISH` to test another fish binary and
 shared harness lives in `tests/common/mod.rs`; it answers the terminal
 queries fish sends at startup.
 
-### Try it / Before-after showcase
+### Before/after showcase
 
-`scripts/try.sh` builds the current checkout and starts your shell with it in
-a temporary sandbox that is deleted on exit. Your startup file is loaded
-without its rrsreadline block (so your prompt and plugins stay), history comes
-from a copy of your history file, and the installed binary, your startup files
-and your real history are never modified:
-
-```sh
-scripts/try.sh                          # this checkout, in Zsh
-scripts/try.sh --version v0.1.6         # a release, to compare in another window
-scripts/try.sh --shell bash --history demo
-scripts/try.sh --shell fish --history demo
-scripts/try.sh --command 'rrsreadline doctor'   # non-interactive
-```
-
-Releases are downloaded for the host, checked against the release's SHA-256
-checksums and cached in `~/.cache/rrsreadline-try/`. `--install` copies the
-build over `~/.local/bin/rrsreadline` after backing up the current binary, and
-`--restore` puts the latest backup back; both ask for confirmation and never
-edit startup files. See `scripts/try.sh --help`.
+See [Try it without installing](#try-it-without-installing) for
+`scripts/try.sh`. For scripted checks, `scripts/try.sh --command 'rrsreadline
+doctor'` runs a command in the sandboxed shell instead of an interactive
+session and fails if your real history file changed.
 
 `scripts/showcase.sh` compares v0.1.6 (or `--before PATH`) with this checkout
 (or `--after PATH`): every scenario in `examples/showcase/scenarios.rs` runs in
@@ -423,8 +507,10 @@ open the report, `--only ID` to run some scenarios and `--list` to list them.
 Bash scenarios need Bash 4.4+ (Homebrew Bash is found automatically on macOS).
 To add a scenario, follow the comment at the top of `scenarios.rs`.
 
-GitHub Actions runs these checks on Ubuntu and macOS (with Homebrew Bash),
-plus an MSRV check, `cargo-deny` (advisories, licenses, bans and sources) and
+GitHub Actions runs these checks on Ubuntu and macOS (with Homebrew Bash and
+fish 4, from Homebrew or the `fish-shell/release-4` PPA), validates the
+generated Zsh, Bash and Fish scripts with `zsh -n`, `bash -n` and
+`fish --no-execute`, and adds an MSRV check, `cargo-deny` (advisories, licenses, bans and sources) and
 a build of every release target. Pushing a `v*` tag runs the tests, builds the
 release archives and publishes them with a checksum file. Dependabot keeps
 Cargo and GitHub Actions dependencies up to date.
