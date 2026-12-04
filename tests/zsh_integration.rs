@@ -142,3 +142,35 @@ fn zsh_preserves_completion_matcher_styles() {
 
     session.send(b"\x03");
 }
+
+#[test]
+fn zsh_suggestions_are_rendered_below_the_prompt_on_screen() {
+    let history = "git status\ngit log\n";
+    let mut session = start_zsh(history, "", "", DEFAULT_TIMEOUT);
+
+    session.send(b"git");
+    let rows = session.wait_for_screen(
+        "the suggestion list on the rendered screen",
+        DEFAULT_TIMEOUT,
+        |rows| {
+            rows.iter().any(|row| row.ends_with("% git"))
+                && rows.iter().any(|row| row.trim() == "git log")
+                && rows.iter().any(|row| row.trim() == "git status")
+        },
+    );
+    let prompt_row = rows
+        .iter()
+        .position(|row| row.ends_with("% git"))
+        .unwrap_or_else(|| {
+            panic!(
+                "prompt row with the typed buffer, screen:\n{}",
+                rows.join("\n")
+            )
+        });
+    assert_eq!(
+        rows[prompt_row + 1].trim(),
+        "git log",
+        "expected the newest suggestion right below the prompt, screen:\n{}",
+        session.screen_text()
+    );
+}
