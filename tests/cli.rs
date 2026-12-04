@@ -553,3 +553,36 @@ fn long_histories_are_read_backwards_in_chunks() {
     // 39998 is multi-line, so the line protocol skips it.
     assert_eq!(stdout(&output), "cmd 39999\ncmd 39997\ncmd 39996\n");
 }
+
+#[test]
+fn closed_stdout_is_not_an_error() {
+    // The read end is closed before the process starts, so every write to
+    // stdout fails with EPIPE, as with `rrsreadline doctor | head -1` once
+    // `head` has exited.
+    let home = FakeHome::new();
+    home.write(".zsh_history", "git status\ngit log\n");
+    for args in [
+        &["doctor", "--shell", "zsh"][..],
+        &["suggest", "git"],
+        &["suggest", "--null", "--display-width", "5", "git"],
+        &["--help"],
+        &["--version"],
+        &["init", "zsh"],
+        &["init", "bash"],
+    ] {
+        let (reader, writer) = std::io::pipe().expect("create pipe");
+        drop(reader);
+        let output = home
+            .command(args)
+            .stdout(writer)
+            .output()
+            .expect("run rrsreadline");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stderr(&output), "", "{args:?}");
+    }
+}
