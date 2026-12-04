@@ -17,6 +17,7 @@ toml = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.32", features = ["poll", "process", "signal", "term"] }
+vt100 = "0.18"
 
 [profile.release]
 lto = true

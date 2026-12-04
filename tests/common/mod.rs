@@ -16,6 +16,12 @@
 //!   something does *not* appear.
 //! - [`ShellSession::clear`] forgets the output collected so far, so each step
 //!   of a scenario asserts only on what that step produced.
+//!
+//! Besides the raw byte stream, every byte is also fed to a `vt100` terminal
+//! emulator. [`ShellSession::screen`] and [`ShellSession::wait_for_screen`]
+//! assert on what a user would actually *see* (after cursor movement, line
+//! clearing and redraws), which the raw stream cannot express — e.g. that no
+//! suggestion lines remain visible after a command was executed.
 
 #![cfg(unix)]
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
@@ -212,6 +218,11 @@ impl ShellOptions {
                 child,
                 home,
                 output: Vec::new(),
+                terminal: vt100::Parser::new(
+                    std::num::NonZeroU16::new(self.rows).expect("non-zero rows"),
+                    std::num::NonZeroU16::new(self.cols).expect("non-zero columns"),
+                    0,
+                ),
                 closed: false,
             },
             ForkptyResult::Child => {
@@ -262,6 +273,8 @@ pub struct ShellSession {
     child: Pid,
     home: PathBuf,
     output: Vec<u8>,
+    /// Terminal emulator fed with every byte since spawn; never cleared.
+    terminal: vt100::Parser,
     closed: bool,
 }
 
@@ -296,6 +309,59 @@ impl ShellSession {
     /// Forgets the collected output.
     pub fn clear(&mut self) {
         self.output.clear();
+    }
+
+    /// The rendered terminal screen, one string per row with trailing
+    /// whitespace removed. Reflects everything printed since spawn,
+    /// regardless of [`clear`](Self::clear).
+    pub fn screen(&self) -> Vec<String> {
+        let (_, cols) = self.terminal.screen().size();
+        self.terminal
+            .screen()
+            .rows(0, cols.get())
+            .map(|row| row.trim_end().to_owned())
+            .collect()
+    }
+
+    /// The rendered screen joined with newlines, for assertion messages.
+    pub fn screen_text(&self) -> String {
+        self.screen().join("\n")
+    }
+
+    /// Cursor position on the rendered screen as `(row, col)`, zero-based.
+    pub fn cursor(&self) -> (u16, u16) {
+        self.terminal.screen().cursor_position()
+    }
+
+    /// Waits until `predicate` accepts the rendered screen rows.
+    ///
+    /// Panics with `expected {description}` and the rendered screen when the
+    /// timeout elapses or the shell exits first.
+    pub fn wait_for_screen(
+        &mut self,
+        description: &str,
+        timeout: Duration,
+        predicate: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rows = self.screen();
+            if predicate(&rows) {
+                return rows;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out after {timeout:?}: expected {description}, screen:\n{}",
+                rows.join("\n")
+            );
+            assert!(
+                !self.closed,
+                "the shell exited: expected {description}, screen:\n{}",
+                rows.join("\n")
+            );
+            self.read_once(remaining);
+        }
     }
 
     /// Waits until the collected output contains `needle`.
@@ -401,6 +467,7 @@ impl ShellSession {
             }
             Ok(size) => {
                 self.output.extend_from_slice(&buffer[..size]);
+                self.terminal.process(&buffer[..size]);
                 true
             }
         }
