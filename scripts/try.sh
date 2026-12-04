@@ -489,8 +489,10 @@ write_demo_history() {
             demo_entries | sed 's/\\n/; /g; s/do; /do /' >"$destination"
             ;;
         fish)
-            demo_entries | sed 's/\\n/; /g; s/do; /do /' | awk '
-                { gsub(/\\/, "\\\\"); printf "- cmd: %s\n  when: %d\n", $0, 1700000000 + NR }
+            # Fish's own format, which keeps `\n` escapes for multi-line
+            # commands; the loop is rewritten in fish syntax.
+            demo_entries | sed -e 's/\\ndo\\n  /\\n    /' -e 's/\\ndone$/\\nend/' | awk '
+                { printf "- cmd: %s\n  when: %d\n", $0, 1700000000 + NR }
             ' >"$destination"
             ;;
     esac
