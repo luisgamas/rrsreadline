@@ -6,8 +6,8 @@ protocolo de línea de comandos y adaptadores por shell que se generan con
 
 ## Núcleo (`src/`)
 
-1. `src/config.rs`: lee `$XDG_CONFIG_HOME/rrsreadline/config.toml` (o
-   `~/.config/rrsreadline/config.toml`) de forma tolerante: un error de sintaxis
+1. `src/config.rs`: lee `$XDG_CONFIG_HOME/rrsreadline/config.toml` si existe
+   (si no, `~/.config/rrsreadline/config.toml`) de forma tolerante: un error de sintaxis
    TOML o un valor inválido vuelven al valor predeterminado correspondiente y
    generan advertencias legibles (claves desconocidas, tipos incorrectos,
    errores de sintaxis) que muestra `rrsreadline doctor`. También resuelve el

@@ -208,15 +208,37 @@ impl Environment {
         }
     }
 
-    /// `$XDG_CONFIG_HOME/rrsreadline/config.toml`, falling back to
+    /// Candidate configuration files, in order of preference:
+    /// `$XDG_CONFIG_HOME/rrsreadline/config.toml`, then
     /// `~/.config/rrsreadline/config.toml`. Relative `XDG_CONFIG_HOME` values
     /// are ignored, as required by the XDG Base Directory specification.
+    pub fn config_candidates(&self) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(xdg) = self
+            .xdg_config_home
+            .as_ref()
+            .filter(|xdg| xdg.is_absolute())
+        {
+            candidates.push(xdg.join("rrsreadline").join("config.toml"));
+        }
+        if let Some(home) = &self.home {
+            let path = home.join(".config").join("rrsreadline").join("config.toml");
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+        candidates
+    }
+
+    /// The configuration file to use: the first candidate that exists, or the
+    /// preferred one when none exists.
     pub fn config_path(&self) -> Option<PathBuf> {
-        let base = match &self.xdg_config_home {
-            Some(xdg) if xdg.is_absolute() => xdg.clone(),
-            _ => self.home.as_ref()?.join(".config"),
-        };
-        Some(base.join("rrsreadline").join("config.toml"))
+        let candidates = self.config_candidates();
+        candidates
+            .iter()
+            .find(|path| path.exists())
+            .or_else(|| candidates.first())
+            .cloned()
     }
 
     /// Expands a leading `~` or `~/`. Returns `None` when the value needs a
@@ -446,25 +468,56 @@ mod tests {
     }
 
     #[test]
-    fn config_path_respects_xdg_config_home() {
-        assert_eq!(
-            environment().config_path(),
-            Some(PathBuf::from("/home/me/.config/rrsreadline/config.toml"))
-        );
+    fn config_candidates_respect_xdg_config_home() {
+        let default = PathBuf::from("/home/me/.config/rrsreadline/config.toml");
+        assert_eq!(environment().config_candidates(), vec![default.clone()]);
         let xdg = Environment {
             xdg_config_home: Some(PathBuf::from("/xdg")),
             ..environment()
         };
         assert_eq!(
-            xdg.config_path(),
-            Some(PathBuf::from("/xdg/rrsreadline/config.toml"))
+            xdg.config_candidates(),
+            vec![
+                PathBuf::from("/xdg/rrsreadline/config.toml"),
+                default.clone()
+            ]
         );
+        let same = Environment {
+            xdg_config_home: Some(PathBuf::from("/home/me/.config")),
+            ..environment()
+        };
+        assert_eq!(same.config_candidates(), vec![default.clone()]);
         let relative = Environment {
             xdg_config_home: Some(PathBuf::from("relative")),
             ..environment()
         };
-        assert_eq!(relative.config_path(), environment().config_path());
+        assert_eq!(relative.config_candidates(), vec![default]);
+        assert!(Environment::default().config_candidates().is_empty());
         assert_eq!(Environment::default().config_path(), None);
+    }
+
+    #[test]
+    fn config_path_prefers_an_existing_file() {
+        let root = std::env::temp_dir().join(format!(
+            "rrsreadline-config-path-test-{}",
+            std::process::id()
+        ));
+        let env = Environment {
+            home: Some(root.join("home")),
+            xdg_config_home: Some(root.join("xdg")),
+        };
+        let xdg_file = root.join("xdg/rrsreadline/config.toml");
+        let home_file = root.join("home/.config/rrsreadline/config.toml");
+
+        assert_eq!(env.config_path(), Some(xdg_file.clone()));
+        fs::create_dir_all(home_file.parent().unwrap()).unwrap();
+        fs::write(&home_file, "").unwrap();
+        assert_eq!(env.config_path(), Some(home_file));
+        fs::create_dir_all(xdg_file.parent().unwrap()).unwrap();
+        fs::write(&xdg_file, "").unwrap();
+        assert_eq!(env.config_path(), Some(xdg_file));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
