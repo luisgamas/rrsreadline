@@ -4,13 +4,18 @@
 
 - [x] Crear crate Rust.
 - [x] Implementar matching por prefijo y contains.
-- [x] Implementar estado de selección.
+- [x] Implementar la selección y navegación en los adaptadores de shell.
 - [x] Crear el primer adaptador Zsh/ZLE.
 - [x] Mostrar y navegar sugerencias desde Zsh.
 - [x] Automatizar la prueba Zsh con un pseudo-terminal.
 - [x] Deduplicar comandos repetidos y aplicar el límite después de deduplicar.
 - [x] Separar la vista de predicciones de la navegación del historial nativo.
-- [ ] Añadir carga/escritura atómica del historial.
+- [x] Cargar el historial de forma robusta: UTF-8 por entrada, *metafy* y
+      comandos multilínea de Zsh, marcas de tiempo de Bash. rRsReadLine solo
+      lee el historial; nunca lo escribe.
+- [x] Configuración XDG tolerante a errores y comando `rrsreadline doctor`.
+- [ ] Pasar el `$HISTFILE` del shell desde los adaptadores (el binario ya
+      acepta `--history-file`).
 
 ## Fase 2 — macOS y Zsh
 
