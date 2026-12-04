@@ -13,7 +13,7 @@ categories = ["command-line-utilities"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.32", features = ["poll", "process", "signal", "term"] }
