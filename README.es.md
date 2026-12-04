@@ -106,10 +106,47 @@ ruta absoluta al binario:
 eval "$(/ruta/absoluta/a/rrsreadline/target/release/rrsreadline init zsh)"
 ```
 
-Usa Up/Down para navegar la lista de predicciones. Presiona Escape para ocultar
-las predicciones y devolver Up/Down al historial nativo; F2 alterna la lista
-sin cambiar el buffer. Tab conserva el completado nativo de comandos, rutas y
-archivos de Zsh. Enter acepta la línea seleccionada.
+Mientras escribes, una lista bajo el prompt muestra sugerencias del historial
+para el texto anterior al cursor:
+
+- Up/Down resaltan un elemento (`❯`, o `>` si el locale no es UTF-8). El
+  buffer no cambia hasta que aceptas el elemento con Enter o Tab.
+- Al aceptar, el buffer contiene el elemento, el cursor queda al final y la
+  lista desaparece. Sigue oculta hasta que editas la línea; cualquier edición
+  (escribir, Backspace, Delete, ...) muestra sugerencias para el nuevo texto.
+- Enter sin ningún elemento resaltado ejecuta el comando. Primero se borra la
+  lista, así que la salida empieza en la fila siguiente al prompt y el
+  siguiente prompt empieza sin lista. Ctrl-C y Ctrl-G también la borran.
+- Escape oculta la lista y devuelve Up/Down al historial nativo; F2 alterna la
+  lista sin cambiar el buffer. Tab conserva el completado nativo de comandos,
+  rutas y archivos de Zsh cuando no hay ningún elemento resaltado.
+
+La integración requiere Zsh 5.3 o posterior. Evalúala cerca del final de
+`~/.zshrc`, después de frameworks y plugins (oh-my-zsh, zsh-autosuggestions,
+temas de prompt):
+
+- Sus hooks `zle-line-init`, `zle-line-pre-redraw` y `zle-line-finish` se
+  registran con `add-zle-hook-widget`, así que los hooks de otros plugins
+  siguen ejecutándose.
+- No redefine ningún widget estándar. Con la lista oculta, Up/Down, Enter y Tab
+  ejecutan el widget que la tecla tenía asignado antes (por ejemplo
+  `up-line-or-beginning-search` de oh-my-zsh).
+- Las teclas se asignan en los keymaps `emacs` y `viins`, para las flechas en
+  modo normal y en modo de cursor de aplicación (`^[[A`/`^[OA`, y
+  `kcuu1`/`kcud1` de terminfo).
+- Las sugerencias se leen de `$HISTFILE` y se piden una vez por consulta:
+  moverse por la lista no vuelve a ejecutar `rrsreadline`.
+- Ctrl-C no ejecuta `zle-line-finish`, así que una función `TRAPINT` borra la
+  lista. Una función `TRAPINT` existente se sigue ejecutando; una definida
+  después de la integración la reemplaza, y un `trap '...' INT` en forma de
+  texto no se modifica.
+
+Escape solo se asigna en el keymap `emacs` si está libre. Como Escape también
+inicia las secuencias de Alt/Meta, Zsh espera `KEYTIMEOUT` (0,4 s por defecto)
+tras un Escape aislado antes de ocultar la lista; rrsreadline no cambia
+`KEYTIMEOUT`. Define `RRSREADLINE_BIND_ESCAPE=0` antes de la línea `eval` para
+no asignar Escape y usa F2 en su lugar. En el modo de inserción de vi, Escape
+sigue cambiando al modo de comandos, donde la lista se oculta.
 
 La configuración opcional se lee desde
 `$XDG_CONFIG_HOME/rrsreadline/config.toml` si ese archivo existe, o en caso
