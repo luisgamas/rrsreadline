@@ -2,9 +2,14 @@
 name = "rrsreadline"
 version = "0.1.6"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Cross-platform shell history suggestions"
 readme = "README.md"
+repository = "https://github.com/luisgamas/rrsreadline"
+homepage = "https://github.com/luisgamas/rrsreadline"
+keywords = ["shell", "history", "zsh", "bash", "readline"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -12,3 +17,8 @@ toml = "0.8"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.32", features = ["poll", "process", "signal", "term"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
