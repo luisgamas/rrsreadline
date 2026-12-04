@@ -1,29 +1,30 @@
 # rRsReadLine
 
-Sugerencias de historial para shells, construido en Rust y con un núcleo
+Sugerencias de historial para Zsh y Bash, construido en Rust y con un núcleo
 independiente del shell.
 
 El proyecto separa el motor de sugerencias de las integraciones específicas de
 cada shell. La documentación principal está disponible en
-[`README.md`](README.md), en inglés.
+[`README.md`](README.md), en inglés. Los cambios relevantes se recogen en
+[`CHANGELOG.md`](CHANGELOG.md) (en inglés).
 
 ## Estado
 
-El núcleo y las integraciones de Zsh/ZLE y Bash/Readline están funcionales.
-Las integraciones Unix se validan en macOS y Linux mediante pruebas locales y
-de CI. Windows queda deliberadamente pospuesto porque PSReadLine ya ofrece
-esta experiencia.
+El núcleo y las integraciones de Zsh/ZLE y Bash/Readline están funcionales en
+macOS y Linux y tienen pruebas de pseudo-terminal en CI. Windows queda
+deliberadamente pospuesto porque PSReadLine ya ofrece esta experiencia.
 
 ## Compatibilidad
 
 | Componente | Estado |
 | --- | --- |
 | Motor de sugerencias Rust | Portable por diseño |
-| macOS + Zsh | Validado |
-| Linux + Zsh | Validado en CI |
-| Bash 4+ | Validado en macOS y Linux |
+| Zsh 5.3+ en macOS y Linux | Soportado; probado en CI |
+| Bash 4.4+ en macOS (Homebrew) y Linux | Soportado; probado en CI y con Bash 4.4 a 5.3. Bash 4.0 a 4.3 no se han probado |
+| Bash 3.2 incluido con macOS | No soportado |
+| Binarios precompilados | macOS x86_64 y arm64; Linux x86_64 y aarch64 (musl estático, sin depender de glibc) |
 | Fish | Planeado |
-| PowerShell/Windows | PSReadLine es la alternativa recomendada |
+| PowerShell/Windows | Pospuesto; PSReadLine es la alternativa recomendada |
 
 ## Objetivos
 
@@ -31,22 +32,23 @@ esta experiencia.
 - Navegar por las sugerencias con las teclas de dirección.
 - Aceptar o cancelar una sugerencia sin perder el buffer actual.
 - Mantener el núcleo independiente del shell y del sistema operativo.
-- Proporcionar adaptadores separados para Zsh, Bash, Fish y PowerShell.
+- Proporcionar adaptadores separados para Zsh, Bash y, más adelante, Fish.
 
 ## Alcance en Windows
 
-rRsReadLine se enfocará en macOS y Linux. Windows ya cuenta con una solución
+rRsReadLine se enfoca en macOS y Linux. Windows ya cuenta con una solución
 madura de historial y predicción mediante PSReadLine, por lo que el adaptador
 nativo de rRsReadLine para Windows queda deliberadamente pospuesto. El núcleo
-seguirá siendo portable por si más adelante resulta útil crear esa integración.
+sigue siendo portable por si más adelante resulta útil crear esa integración.
 
 ## Instalación
 
 ### Binario precompilado
 
-El instalador detecta tu shell padre, descarga el binario de release para
-macOS o Linux, verifica su checksum SHA-256, lo instala en `~/.local/bin` y
-configura el archivo de inicio del shell sin requerir Rust:
+El instalador detecta tu shell padre, descarga el archivo de release para
+macOS o Linux (binarios musl estáticos en Linux), verifica su checksum
+SHA-256, instala el binario en `~/.local/bin` y configura el archivo de inicio
+del shell sin requerir Rust:
 
 ```sh
 curl --fail --silent --show-error --location \
@@ -55,15 +57,21 @@ curl --fail --silent --show-error --location \
 ```
 
 Después abre una nueva terminal. El instalador añade un bloque idempotente y
-marcado a `~/.zshrc` para Zsh, `~/.bashrc` para Bash en Linux o
-`~/.bash_profile` para Bash en macOS. Antes de modificarlo crea una copia de
-respaldo en `<archivo-de-inicio>.rrsreadline.bak` y nunca añade un segundo
-bloque de integración.
+marcado (`# >>> rrsreadline initialize >>>`) a `~/.zshrc` para Zsh,
+`~/.bashrc` para Bash en Linux o `~/.bash_profile` para Bash en macOS. Antes
+de la primera modificación crea una copia de respaldo en
+`<archivo-de-inicio>.rrsreadline.bak` y nunca añade un segundo bloque de
+integración. Si el `bash` del `PATH` es anterior a Bash 4, instala el binario
+pero no modifica el archivo de inicio.
 
-Usa `--shell zsh` o `--shell bash` si la detección automática no está
-disponible. Usa `--no-config` para instalar únicamente el binario. Define
-`RRSREADLINE_VERSION=vX.Y.Z` para instalar una versión específica o
-`RRSREADLINE_INSTALL_DIR=/ruta/personalizada` para elegir otro destino:
+Opciones del instalador:
+
+- `--shell zsh` o `--shell bash` si la detección automática no está
+  disponible; `--shell none` o `--no-config` para instalar solo el binario.
+- `RRSREADLINE_VERSION=vX.Y.Z` instala una versión específica (las versiones
+  hasta v0.1.6 solo tienen archivos Linux con glibc, que el instalador elige
+  automáticamente).
+- `RRSREADLINE_INSTALL_DIR=/ruta/personalizada` elige otro destino.
 
 ```sh
 curl --fail --silent --show-error --location \
@@ -83,149 +91,123 @@ fijar.
 
 ### Compilar desde el código fuente
 
-Los desarrolladores con Rust pueden instalar directamente la versión más
-reciente del código fuente:
+Los desarrolladores con Rust (1.88 o posterior) pueden instalar directamente
+la versión más reciente del código fuente:
 
 ```sh
 cargo install --git https://github.com/luisgamas/rrsreadline --locked
 ```
 
-## Probarlo con Zsh
-
-Compila el binario y evalúa la integración en la sesión actual de Zsh:
+O compilar una copia local y probarla en la sesión actual:
 
 ```sh
 cargo build --release
-eval "$(./target/release/rrsreadline init zsh)"
+eval "$(./target/release/rrsreadline init zsh)"   # o: init bash
 ```
 
-Para activarlo permanentemente, añade lo siguiente a `~/.zshrc`, usando la
-ruta absoluta al binario:
+### Configuración manual
+
+Sin el instalador, añade una línea cerca del final del archivo de inicio,
+después de frameworks y plugins:
 
 ```sh
-eval "$(/ruta/absoluta/a/rrsreadline/target/release/rrsreadline init zsh)"
+eval "$(rrsreadline init zsh)"    # ~/.zshrc
+eval "$(rrsreadline init bash)"   # ~/.bashrc (~/.bash_profile para shells de login en macOS)
 ```
 
-Mientras escribes, una lista bajo el prompt muestra sugerencias del historial
-para el texto anterior al cursor:
+Usa la ruta absoluta del binario si no está en el `PATH`. El script generado
+llama al binario por la ruta absoluta desde la que se generó.
 
-- Up/Down resaltan un elemento (`❯`, o `>` si el locale no es UTF-8). El
-  buffer no cambia hasta que aceptas el elemento con Enter o Tab.
-- Al aceptar, el buffer contiene el elemento, el cursor queda al final y la
-  lista desaparece. Sigue oculta hasta que editas la línea; cualquier edición
-  (escribir, Backspace, Delete, ...) muestra sugerencias para el nuevo texto.
-- Enter sin ningún elemento resaltado ejecuta el comando. Primero se borra la
-  lista, así que la salida empieza en la fila siguiente al prompt y el
-  siguiente prompt empieza sin lista. Ctrl-C y Ctrl-G también la borran.
-- Escape oculta la lista y devuelve Up/Down al historial nativo; F2 alterna la
-  lista sin cambiar el buffer. Tab conserva el completado nativo de comandos,
-  rutas y archivos de Zsh cuando no hay ningún elemento resaltado.
+Para desinstalar, elimina el bloque marcado (o la línea `eval`) del archivo de
+inicio y borra `~/.local/bin/rrsreadline`.
 
-La integración requiere Zsh 5.3 o posterior. Evalúala cerca del final de
-`~/.zshrc`, después de frameworks y plugins (oh-my-zsh, zsh-autosuggestions,
-temas de prompt):
+## Cómo se comporta la lista de sugerencias
+
+Ambos shells comparten el mismo modelo:
+
+- **Al escribir** aparece bajo el prompt una lista con entradas del historial
+  que coinciden con el texto anterior al cursor, de la más reciente a la más
+  antigua y sin duplicados. Nunca se sugiere una entrada igual al texto
+  escrito.
+- **Up/Down** resaltan un elemento (`❯`, o `>` si el locale no es UTF-8). La
+  lista es circular.
+- **Enter o Tab** sobre un elemento resaltado lo aceptan en la línea **sin
+  ejecutarlo**: la línea contiene el elemento, el cursor queda al final y la
+  lista desaparece. Pulsa Enter otra vez para ejecutarlo.
+- **Editar la línea** (escribir, Backspace, Delete, ...) vuelve a mostrar la
+  lista para el nuevo texto.
+- **Ejecutar** una línea (Enter sin elemento resaltado), **Ctrl-C**,
+  **Ctrl-G** y **Enter en una línea vacía** borran primero la lista, así que la
+  salida de los comandos nunca se mezcla con las sugerencias y el siguiente
+  prompt empieza sin lista.
+- **Escape** oculta la lista. Mientras está oculta, o si no hay sugerencias,
+  Up/Down ejecutan el comando de historial nativo que las teclas tenían
+  asignado antes (por ejemplo `up-line-or-beginning-search` en Zsh o
+  `history-search-backward` desde `~/.inputrc` en Bash).
+- **Tab** sin elemento resaltado conserva el completado nativo del shell.
+- **F2** alterna la lista sin cambiar la línea (solo Zsh).
+
+Las sugerencias se leen del `$HISTFILE` del shell; rrsreadline nunca lo
+modifica. Los comandos multilínea nunca se sugieren.
+
+Diferencias entre shells:
+
+| | Zsh | Bash |
+| --- | --- | --- |
+| Resaltar un elemento | La línea no cambia hasta aceptar el elemento | El elemento se muestra como vista previa en la línea; escribir o Backspace continúan desde el texto que habías escrito |
+| F2 | Alterna la lista (solo si está libre) | No se asigna |
+| Ctrl-P/Ctrl-N | Nativos | Igual que Up/Down |
+| Escape | Se asigna en el keymap `emacs` si está libre | Se asigna en el keymap actual |
+| Modo vi | `viins` está soportado; la lista se oculta en `vicmd` | Solo se asigna el keymap actual (normalmente `emacs`) |
+| Sugerencias largas | ZLE las reparte en varias filas | Se recortan al ancho de la terminal; la lista se acorta para caber en las filas bajo el prompt |
+
+## Zsh
+
+La integración requiere Zsh 5.3 o posterior (las versiones anteriores muestran
+un error y no se asigna nada). Evalúala cerca del final de `~/.zshrc`, después
+de frameworks y plugins (oh-my-zsh, zsh-autosuggestions, temas de prompt):
 
 - Sus hooks `zle-line-init`, `zle-line-pre-redraw` y `zle-line-finish` se
   registran con `add-zle-hook-widget`, así que los hooks de otros plugins
   siguen ejecutándose.
 - No redefine ningún widget estándar. Con la lista oculta, Up/Down, Enter y Tab
-  ejecutan el widget que la tecla tenía asignado antes (por ejemplo
-  `up-line-or-beginning-search` de oh-my-zsh).
+  ejecutan el widget que la tecla tenía asignado antes.
 - Las teclas se asignan en los keymaps `emacs` y `viins`, para las flechas en
   modo normal y en modo de cursor de aplicación (`^[[A`/`^[OA`, y
-  `kcuu1`/`kcud1` de terminfo).
-- Las sugerencias se leen de `$HISTFILE` y se piden una vez por consulta:
-  moverse por la lista no vuelve a ejecutar `rrsreadline`.
+  `kcuu1`/`kcud1` de terminfo). Shift-Tab se asigna a `reverse-menu-complete`
+  solo si está libre.
+- Las sugerencias se piden una vez por consulta y prompt: moverse por la lista
+  no vuelve a ejecutar `rrsreadline`.
 - Ctrl-C no ejecuta `zle-line-finish`, así que una función `TRAPINT` borra la
   lista. Una función `TRAPINT` existente se sigue ejecutando; una definida
   después de la integración la reemplaza, y un `trap '...' INT` en forma de
   texto no se modifica.
 
-Escape solo se asigna en el keymap `emacs` si está libre. Como Escape también
-inicia las secuencias de Alt/Meta, Zsh espera `KEYTIMEOUT` (0,4 s por defecto)
-tras un Escape aislado antes de ocultar la lista; rrsreadline no cambia
-`KEYTIMEOUT`. Define `RRSREADLINE_BIND_ESCAPE=0` antes de la línea `eval` para
-no asignar Escape y usa F2 en su lugar. En el modo de inserción de vi, Escape
-sigue cambiando al modo de comandos, donde la lista se oculta.
-
-La configuración opcional se lee desde
-`$XDG_CONFIG_HOME/rrsreadline/config.toml` si ese archivo existe, o en caso
-contrario desde `~/.config/rrsreadline/config.toml` (para Zsh y Bash). Todas las
-claves son opcionales:
-
-```toml
-matching = "prefix"        # o "contains"
-max_suggestions = 10
-case_sensitive = false
-# history_file = "~/.zsh_history"
-```
-
-El valor predeterminado es de 10 sugerencias. Cambia `max_suggestions` para
-modificar el límite. Después de cambiarlo, vuelve a evaluar `rrsreadline init
-bash` en Bash. Un valor inválido vuelve a su valor predeterminado en lugar de
-descartar todo el archivo.
-
-El archivo de historial se elige en este orden: `history_file` del archivo de
-configuración si está definido, después el archivo que la integración del
-shell pasa con `--history-file` (el `$HISTFILE` del shell) y por último
-`~/.zsh_history` o `~/.bash_history`. Deja `history_file` sin definir salvo que
-necesites ignorar `$HISTFILE`. Los comandos multilínea nunca se sugieren.
-
-Ejecuta `rrsreadline doctor` para revisar el archivo de configuración (incluidas
-las advertencias sobre claves desconocidas o valores inválidos), la
-configuración efectiva, el historial en uso y el locale:
-
-```sh
-rrsreadline doctor --shell zsh --history-file "$HISTFILE"
-```
+Como Escape también inicia las secuencias de Alt/Meta, Zsh espera `KEYTIMEOUT`
+(0,4 s por defecto) tras un Escape aislado antes de ocultar la lista;
+rrsreadline no cambia `KEYTIMEOUT`. Define `RRSREADLINE_BIND_ESCAPE=0` antes de
+la línea `eval` para no asignar Escape y usa F2 en su lugar. En el modo de
+inserción de vi, Escape sigue cambiando al modo de comandos, donde la lista se
+oculta.
 
 ## Bash
 
-El adaptador de Bash requiere Bash 4.4 o posterior (se prueba con 4.4, 5.0,
-5.1, 5.2 y 5.3) porque utiliza `bind -x` con las variables modificables
-`READLINE_LINE` y `READLINE_POINT`. El Bash 3.2 incluido con macOS es demasiado
-antiguo para la integración. Instala una versión actual con Homebrew:
+El adaptador de Bash requiere Bash 4.4 o posterior porque utiliza `bind -x`
+con las variables modificables `READLINE_LINE` y `READLINE_POINT` y expande el
+prompt con `${PS1@P}`. Se prueba con Bash 4.4, 5.0, 5.1, 5.2 y 5.3; las
+versiones 4.0 a 4.3 no se han probado. El Bash 3.2 incluido con macOS es
+demasiado antiguo. Instala una versión actual con Homebrew y úsala como shell:
 
 ```sh
 brew install bash
 ```
 
-Después inicia ese Bash y evalúa, cerca del final de `~/.bashrc`:
-
-```sh
-eval "$(rrsreadline init bash)"
-```
-
-Mientras escribes, una lista bajo el prompt muestra sugerencias del historial
-para el texto anterior al cursor:
-
-- Up/Down resaltan un elemento (`❯`, o `>` si el locale no es UTF-8) y lo
-  muestran como vista previa en la línea. Si escribes o pulsas Backspace
-  mientras un elemento solo está resaltado, se continúa desde el texto que
-  habías escrito.
-- Enter o Tab aceptan el elemento resaltado sin ejecutarlo: la línea contiene
-  el elemento, el cursor queda al final y la lista desaparece. Sigue oculta
-  hasta que editas la línea; escribir, Backspace, Delete, Ctrl-W, Ctrl-U,
-  Ctrl-K o Alt-Backspace muestran sugerencias para el nuevo texto. Un segundo
-  Enter lo ejecuta.
-- Enter sin ningún elemento resaltado ejecuta el comando. Primero se borra la
-  lista, así que la salida empieza en la fila siguiente al prompt y el
-  siguiente prompt empieza sin lista. Ctrl-C y Ctrl-G también la borran.
-- Escape oculta la lista. Con la lista oculta o vacía, Up/Down ejecutan el
-  comando de Readline que las flechas tenían asignado antes
-  (`previous-history` o, por ejemplo, `history-search-backward` desde
-  `~/.inputrc`), así que los comandos de la sesión actual están disponibles.
-  Tab conserva el completado nativo de comandos, rutas y archivos de Bash
-  cuando no hay ningún elemento resaltado.
-
 Detalles y efectos secundarios:
 
-- Las sugerencias se leen de `$HISTFILE` (se pasa con `--history-file`).
 - Si el prompt está cerca del final de la terminal, la terminal se desplaza
-  para que la lista sea visible. Las sugerencias largas se recortan al ancho
-  de la terminal. El ancho del prompt se calcula una vez por prompt con
-  `${PS1@P}`, lo que ejecuta una vez más las sustituciones de comandos de
-  `PS1`.
+  para que la lista sea visible. El ancho del prompt se calcula una vez por
+  prompt con `${PS1@P}`, lo que ejecuta una vez más las sustituciones de
+  comandos de `PS1`.
 - Las teclas que llegan juntas (escritura rápida o un pegado sin *bracketed
   paste*) ejecutan `rrsreadline` una sola vez. Un pegado con *bracketed paste*
   lo inserta el propio Readline; la lista reaparece con la siguiente tecla.
@@ -238,14 +220,74 @@ Detalles y efectos secundarios:
   teclas. Añade `bind 'set keyseq-timeout 50'` a `~/.bashrc` para un Escape más
   rápido (las teclas Meta escritas como Escape seguido de otra tecla tendrán
   que escribirse rápido).
-- Se reasignan en el keymap actual (normalmente `emacs`) las teclas
-  imprimibles, Backspace, Enter, Tab (mientras hay un elemento resaltado),
-  Up/Down, Ctrl-P/Ctrl-N, Escape y Ctrl-G. Como Backspace ya no es
-  `backward-delete-char`, termina una búsqueda incremental con Ctrl-R en lugar
-  de editar el texto buscado. Ctrl-W, Ctrl-U, Ctrl-K, Alt-D y Alt-Backspace
-  siguen ejecutando sus comandos de Readline, pero los cortes consecutivos ya
-  no se acumulan en una sola entrada del *kill ring*.
-- La entrada no ASCII actualiza la lista en locales UTF-8.
+- Se reasignan en el keymap actual las teclas imprimibles, Backspace, Enter,
+  Tab (mientras hay un elemento resaltado), Up/Down, Ctrl-P/Ctrl-N, Escape y
+  Ctrl-G. Como Backspace ya no es `backward-delete-char`, termina una búsqueda
+  incremental con Ctrl-R en lugar de editar el texto buscado. Ctrl-W, Ctrl-U,
+  Ctrl-K, Alt-D, Alt-Backspace y Delete siguen ejecutando sus comandos de
+  Readline y actualizan la lista, pero los cortes consecutivos ya no se
+  acumulan en una sola entrada del *kill ring*.
+- La entrada no ASCII actualiza la lista en locales UTF-8 cuando la variable
+  `convert-meta` de Readline está desactivada.
+
+## Configuración
+
+La configuración es opcional y común a ambos shells. Se lee desde
+`$XDG_CONFIG_HOME/rrsreadline/config.toml` si ese archivo existe o, en caso
+contrario, desde `~/.config/rrsreadline/config.toml`. Todas las claves son
+opcionales:
+
+```toml
+matching = "prefix"        # o "contains"
+max_suggestions = 10
+case_sensitive = false
+# history_file = "~/.zsh_history"
+```
+
+Un valor inválido vuelve a su valor predeterminado en lugar de descartar todo
+el archivo, y las claves desconocidas se ignoran; `rrsreadline doctor` informa
+de ambos casos. Los cambios se aplican en la siguiente búsqueda de
+sugerencias. En Bash, vuelve a evaluar `rrsreadline init bash` (o abre una
+nueva terminal) después de cambiar `max_suggestions`, porque el número de
+filas de la lista se fija al generar el script.
+
+El archivo de historial se elige en este orden:
+
+1. `history_file` del archivo de configuración, si está definido (se expande
+   `~`).
+2. El `$HISTFILE` del shell, que la integración pasa con `--history-file`.
+3. `~/.zsh_history` o `~/.bash_history`.
+
+Deja `history_file` sin definir salvo que necesites ignorar `$HISTFILE`.
+
+## Solución de problemas
+
+Ejecuta `rrsreadline doctor` para revisar el archivo de configuración
+(incluidas las advertencias sobre claves desconocidas o valores inválidos), la
+configuración efectiva, el historial en uso con su número de entradas y el
+locale. Termina con código 1 si encuentra errores. Pásale el mismo historial
+que usa la integración:
+
+```sh
+rrsreadline doctor --shell zsh --history-file "$HISTFILE"
+rrsreadline doctor --shell bash --history-file "$HISTFILE"
+```
+
+Problemas frecuentes:
+
+- **No aparecen comandos recientes.** La lista lee el archivo de historial, y
+  los shells suelen escribirlo al salir. Usa `setopt INC_APPEND_HISTORY` (o
+  `SHARE_HISTORY`) en Zsh, o añade `history -a` a `PROMPT_COMMAND` antes de la
+  línea `eval` en Bash, para que los comandos estén disponibles al momento.
+- **No pasa nada en Bash en macOS.** Revisa `bash --version`; el Bash 3.2 del
+  sistema no está soportado.
+- **Aparece `>` en lugar de `❯`.** El locale no es UTF-8; `doctor` muestra el
+  `LC_ALL`/`LC_CTYPE`/`LANG` efectivo.
+- **Up/Down perdieron un widget de historial personalizado.** rrsreadline
+  recurre a la asignación que existía al evaluar la integración, así que
+  evalúala después de plugins y asignaciones de teclas.
+- **Escape tarda en responder.** Consulta `KEYTIMEOUT` (Zsh) y
+  `keyseq-timeout` (Bash) más arriba.
 
 ## Desarrollo
 
@@ -258,18 +300,25 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo deny check   # requiere cargo-deny
 ```
 
-En sistemas Unix, `cargo test` ejecuta pruebas de integración PTY para Bash y
-Zsh. Las pruebas de Bash requieren Bash 4+ y las de Zsh requieren `zsh` en
-`PATH`; se ejecutan con un `HOME` temporal y una configuración regional UTF-8,
-independientes de tu propia configuración de shell. El arnés compartido está en
-`tests/common/mod.rs`. GitHub Actions ejecuta estas comprobaciones en macOS y
-Linux, además de una verificación de la MSRV, `cargo-deny` (avisos de
+En sistemas Unix, `cargo test` también ejecuta pruebas de integración de Bash y
+Zsh en un pseudo-terminal y comprueba la pantalla renderizada con el emulador
+de terminal `vt100`. Se ejecutan con un `HOME` temporal y un locale UTF-8,
+independientes de tu propia configuración de shell. Las pruebas de Zsh
+requieren `zsh` en el `PATH`; las de Bash se omiten si el `bash` del `PATH` es
+anterior a 4.0, así que en macOS pon un Bash de Homebrew primero en el `PATH`.
+El arnés compartido está en `tests/common/mod.rs`.
+
+GitHub Actions ejecuta estas comprobaciones en Ubuntu y macOS (con Bash de
+Homebrew), además de una verificación de la MSRV, `cargo-deny` (avisos de
 seguridad, licencias, prohibiciones y orígenes) y una compilación de cada
-objetivo de release.
+objetivo de release. Publicar una etiqueta `v*` ejecuta las pruebas, compila
+los archivos de release y los publica con un archivo de checksums. Dependabot
+mantiene actualizadas las dependencias de Cargo y de GitHub Actions.
 
 La arquitectura y el roadmap están documentados en
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) y
-[`docs/ROADMAP.md`](docs/ROADMAP.md).
+[`docs/ROADMAP.md`](docs/ROADMAP.md). Consulta [`CHANGELOG.md`](CHANGELOG.md)
+para las notas de cada versión.
 
 ## Licencia
 
