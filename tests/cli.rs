@@ -205,6 +205,14 @@ fn config_is_read_from_xdg_config_home_and_is_lenient() {
     assert!(output.status.success());
     assert_eq!(stdout(&output), "git c\n");
     assert_eq!(stderr(&output), "");
+
+    // Without a file under XDG_CONFIG_HOME, ~/.config is still used.
+    let output = home
+        .command(&["suggest", "git"])
+        .env("XDG_CONFIG_HOME", home.path().join("empty-xdg"))
+        .output()
+        .expect("run rrsreadline");
+    assert_eq!(stdout(&output), "git c\ngit b\n");
 }
 
 #[test]

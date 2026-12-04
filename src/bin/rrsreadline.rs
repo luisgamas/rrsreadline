@@ -388,8 +388,8 @@ Options:
                         configuration file takes precedence.
   --                    End of options; the remaining arguments form the query.
 
-Configuration file: $XDG_CONFIG_HOME/rrsreadline/config.toml
-                    (default: ~/.config/rrsreadline/config.toml)",
+Configuration file: $XDG_CONFIG_HOME/rrsreadline/config.toml if it exists,
+otherwise ~/.config/rrsreadline/config.toml.",
         version = env!("CARGO_PKG_VERSION")
     );
 }

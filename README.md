@@ -109,9 +109,9 @@ without changing the buffer. Tab keeps Zsh's native command, path, and file
 completion. Enter accepts the currently selected line.
 
 Optional configuration is read from
-`$XDG_CONFIG_HOME/rrsreadline/config.toml`, or
-`~/.config/rrsreadline/config.toml` when `XDG_CONFIG_HOME` is unset (for both
-Zsh and Bash). Every key is optional:
+`$XDG_CONFIG_HOME/rrsreadline/config.toml` when that file exists, otherwise from
+`~/.config/rrsreadline/config.toml` (for both Zsh and Bash). Every key is
+optional:
 
 ```toml
 matching = "prefix"        # or "contains"
