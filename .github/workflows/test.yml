@@ -27,13 +27,15 @@ jobs:
       - name: Install shell dependencies on Linux
         if: runner.os == 'Linux'
         run: |
+          # Ubuntu's own fish package is 3.x; the Fish adapter needs 4.0+.
+          sudo add-apt-repository --yes ppa:fish-shell/release-4
           sudo apt-get update
-          sudo apt-get install --yes zsh
+          sudo apt-get install --yes zsh fish
 
-      - name: Install modern Bash on macOS
+      - name: Install modern Bash and fish on macOS
         if: runner.os == 'macOS'
         run: |
-          brew install bash
+          brew install bash fish
           echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust toolchain
@@ -45,6 +47,7 @@ jobs:
         run: |
           bash --version | head -1
           zsh --version
+          fish --version
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -56,6 +59,9 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
       - name: Run tests
+        env:
+          # Fail instead of skipping the Fish tests if fish 4 is missing.
+          RRSREADLINE_REQUIRE_FISH: "1"
         run: cargo test --all-targets --locked -- --test-threads=1
 
       - name: Validate generated shell scripts
@@ -63,3 +69,4 @@ jobs:
           cargo build --locked --release
           ./target/release/rrsreadline init bash | bash -n
           ./target/release/rrsreadline init zsh | zsh -n
+          ./target/release/rrsreadline init fish | fish --no-execute
