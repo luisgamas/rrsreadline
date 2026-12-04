@@ -11,11 +11,12 @@ configure_shell=1
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--shell auto|zsh|bash|none] [--no-config]
+Usage: install.sh [--shell auto|zsh|bash|fish|none] [--no-config]
 
 Install the latest prebuilt rrsreadline binary and configure the selected
 interactive shell. The shell configuration is idempotent and is not repeated
 when an rrsreadline integration already exists.
+Fish is configured in ~/.config/fish/conf.d/rrsreadline.fish.
 EOF
 }
 
@@ -23,7 +24,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --shell)
             if [ "$#" -lt 2 ]; then
-                printf '%s\n' 'rrsreadline: --shell requires auto, zsh, bash, or none.' >&2
+                printf '%s\n' 'rrsreadline: --shell requires auto, zsh, bash, fish, or none.' >&2
                 exit 2
             fi
             shell_mode="$2"
@@ -51,7 +52,7 @@ if [ -z "$home_dir" ] && [ -z "${RRSREADLINE_INSTALL_DIR:-}" ]; then
 fi
 
 case "$shell_mode" in
-    auto|zsh|bash|none) ;;
+    auto|zsh|bash|fish|none) ;;
     *)
         printf 'rrsreadline: unsupported shell: %s\n' "$shell_mode" >&2
         exit 2
@@ -175,7 +176,7 @@ normalize_shell_name() {
     candidate=$1
     candidate=$(printf '%s' "$candidate" | sed 's|.*/||; s/^-//')
     case "$candidate" in
-        zsh|bash) printf '%s\n' "$candidate" ;;
+        zsh|bash|fish) printf '%s\n' "$candidate" ;;
         *) printf '%s\n' '' ;;
     esac
 }
@@ -195,6 +196,13 @@ detect_shell() {
 shell_quote() {
     value=$1
     value=$(printf '%s' "$value" | sed "s/'/'\\\\''/g")
+    printf "'%s'\n" "$value"
+}
+
+# Fish single quotes only treat \\ and \' as escapes.
+fish_quote() {
+    value=$1
+    value=$(printf '%s' "$value" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")
     printf "'%s'\n" "$value"
 }
 
@@ -221,6 +229,21 @@ configure_shell() {
                 config_file="$home_dir/.bashrc"
             fi
             ;;
+        fish)
+            # The Fish adapter needs fish 4.0+.
+            # shellcheck disable=SC2016 # $version is expanded by fish
+            if ! fish --no-config -c 'string match -qr -- "^([4-9]|[1-9][0-9]+)\\." $version' >/dev/null 2>&1; then
+                printf '%s\n' 'rrsreadline: fish 4.0 or newer is required for shell integration.' >&2
+                printf '%s\n' 'The binary was installed, but the Fish configuration was not changed.' >&2
+                return
+            fi
+            fish_config_dir=${XDG_CONFIG_HOME:-}
+            case "$fish_config_dir" in
+                /*) ;;
+                *) fish_config_dir="$home_dir/.config" ;;
+            esac
+            config_file="$fish_config_dir/fish/conf.d/rrsreadline.fish"
+            ;;
         none)
             return
             ;;
@@ -231,15 +254,23 @@ configure_shell() {
         return
     fi
 
-    integration_pattern="init $selected_shell)"
     marker_pattern="# >>> rrsreadline initialize >>>"
-    if [ -f "$config_file" ] && {
-        grep -Fq "$integration_pattern" "$config_file" ||
-        grep -Fq "$marker_pattern" "$config_file"
-    }; then
-        printf 'Shell integration already exists in %s; no duplicate was added.\n' "$config_file"
-        return
+    integration_pattern="init $selected_shell)"
+    other_file=
+    if [ "$selected_shell" = fish ]; then
+        integration_pattern="init fish |"
+        # An integration added to config.fish by hand also counts.
+        other_file="$fish_config_dir/fish/config.fish"
     fi
+    for existing_file in "$config_file" "$other_file"; do
+        if [ -n "$existing_file" ] && [ -f "$existing_file" ] && {
+            grep -Fq "$integration_pattern" "$existing_file" ||
+            grep -Fq "$marker_pattern" "$existing_file"
+        }; then
+            printf 'Shell integration already exists in %s; no duplicate was added.\n' "$existing_file"
+            return
+        fi
+    done
 
     config_dir=$(dirname "$config_file")
     mkdir -p "$config_dir"
@@ -251,10 +282,18 @@ configure_shell() {
         cat "$config_file" > "$temporary_config"
     fi
 
-    path_line=$(printf 'export PATH=%s:$PATH' "$quoted_install_dir")
-    integration_line=$(printf 'eval "$(%s init %s)"' "$quoted_binary" "$selected_shell")
-    printf '\n# >>> rrsreadline initialize >>>\n%s\n%s\n# <<< rrsreadline initialize <<<\n' \
-        "$path_line" "$integration_line" >> "$temporary_config"
+    if [ "$selected_shell" = fish ]; then
+        fish_install_dir=$(fish_quote "$install_dir")
+        fish_binary=$(fish_quote "$binary_path")
+        # shellcheck disable=SC2016 # $PATH is expanded by fish
+        printf '\n# >>> rrsreadline initialize >>>\nif status is-interactive\n    contains -- %s $PATH; or set -gx PATH %s $PATH\n    %s init fish | source\nend\n# <<< rrsreadline initialize <<<\n' \
+            "$fish_install_dir" "$fish_install_dir" "$fish_binary" >> "$temporary_config"
+    else
+        path_line=$(printf 'export PATH=%s:$PATH' "$quoted_install_dir")
+        integration_line=$(printf 'eval "$(%s init %s)"' "$quoted_binary" "$selected_shell")
+        printf '\n# >>> rrsreadline initialize >>>\n%s\n%s\n# <<< rrsreadline initialize <<<\n' \
+            "$path_line" "$integration_line" >> "$temporary_config"
+    fi
 
     if [ -f "$config_file" ]; then
         if [ "$os" = Darwin ]; then
@@ -268,7 +307,11 @@ configure_shell() {
     fi
     mv "$temporary_config" "$config_file"
     printf 'Configured %s integration in %s.\n' "$selected_shell" "$config_file"
-    printf 'Open a new terminal, or run: . %s\n' "$config_file"
+    if [ "$selected_shell" = fish ]; then
+        printf 'Open a new terminal, or run: source %s\n' "$config_file"
+    else
+        printf 'Open a new terminal, or run: . %s\n' "$config_file"
+    fi
 }
 
 if [ "$configure_shell" -eq 1 ]; then
@@ -276,8 +319,8 @@ if [ "$configure_shell" -eq 1 ]; then
         shell_mode=$(detect_shell)
     fi
     if [ -z "$shell_mode" ]; then
-        printf '%s\n' 'Could not detect Zsh or Bash; the binary was installed without shell configuration.' >&2
-        printf '%s\n' 'Re-run with --shell zsh or --shell bash.' >&2
+        printf '%s\n' 'Could not detect Zsh, Bash or Fish; the binary was installed without shell configuration.' >&2
+        printf '%s\n' 'Re-run with --shell zsh, --shell bash or --shell fish.' >&2
     elif [ "$shell_mode" = none ]; then
         printf '%s\n' 'Shell configuration skipped (--shell none).'
     else
