@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rrsreadline suggest` protocol v2 (backward compatible): `--null` prints
+  NUL-terminated records and includes multi-line commands, and
+  `--display-width N` appends a 0x1F separator and a single-line,
+  terminal-safe rendering at most N columns wide. See
+  `docs/ARCHITECTURE.md`.
+- `matching = "fuzzy"`: ordered-subsequence matching ranked by match quality
+  and recency.
+- `--shell fish` for `suggest` and `doctor` reads Fish history.
+- `suggest` reads the history backwards and stops as soon as it has enough
+  suggestions, so prefix/contains lookups no longer depend on history size.
 - `rrsreadline doctor [--shell zsh|bash] [--history-file PATH]` reports the
   configuration file and its warnings, the effective settings, the history
   file in use with its entry count, and whether the locale is UTF-8. It exits
