@@ -5,6 +5,13 @@
 //! used. Entries that are still invalid after the format-specific decoding are
 //! skipped (and counted) instead of being replaced with U+FFFD.
 //!
+//! Zsh lines are decoded one by one: a line is unmetafied unless that makes it
+//! invalid UTF-8 while its raw bytes are valid, in which case the raw bytes
+//! are used. Zsh itself always metafies what it writes, but other tools that
+//! append to `$HISTFILE` may write plain UTF-8, whose bytes can include Zsh's
+//! `Meta` byte (`0x83`, as in `テ`, `e3 83 86`); unmetafying those lines
+//! would corrupt them. Valid metafied lines are never affected.
+//!
 //! Two readers share the same format rules:
 //!
 //! - [`History::parse`] / [`load_file`] decode a whole file oldest first. They
@@ -271,7 +278,7 @@ impl ReverseScanner {
         self.starts.push(start);
         let mut first_separator = separator;
         while let Some(end) = first_separator {
-            match ends_with_backslash(window, end, at_start) {
+            match zsh_line_continues(window, end, at_start) {
                 None => return Scan::NeedMore,
                 Some(false) => break,
                 Some(true) => {}
@@ -296,13 +303,12 @@ impl ReverseScanner {
                 0 => window.len(),
                 _ => self.starts[index - 1] - 1,
             };
-            let line = &window[start..end];
-            unmetafy_into(line, &mut self.scratch);
+            decode_zsh_line_into(&window[start..end], &mut self.scratch);
             if index > 0 {
                 // The decoded line ends with the continuation backslash.
                 self.scratch.pop();
                 self.scratch.push(b'\n');
-            } else if decoded_last_byte(line) == Some(b'\\') {
+            } else if self.scratch.last() == Some(&b'\\') {
                 // The file ended in the middle of a multi-line command.
                 self.scratch.pop();
             }
@@ -379,8 +385,7 @@ fn last_newline(bytes: &[u8]) -> (Option<usize>, bool) {
 }
 
 /// Whether the Zsh line ending at the newline `end` ends with a backslash
-/// once unmetafied (see [`decoded_last_byte`]). Returns `None` when more
-/// bytes are needed to decide.
+/// once unmetafied. Returns `None` when more bytes are needed to decide.
 ///
 /// Only the end of the line is inspected: a run of `Meta` bytes always starts
 /// at a pair boundary, because any other byte (including the newline before
@@ -411,19 +416,42 @@ fn ends_with_backslash(window: &[u8], end: usize, at_start: bool) -> Option<bool
     Some((byte == b'\\') == (run.is_multiple_of(2)))
 }
 
-/// The last byte of the unmetafied form of `line`.
-fn decoded_last_byte(line: &[u8]) -> Option<u8> {
-    let (&last, rest) = line.split_last()?;
-    let run = meta_run_before(line, rest.len());
-    if last != ZSH_META {
-        return Some(if run % 2 == 1 { last ^ 0x20 } else { last });
+/// Whether the decoded form of the Zsh line ending at the newline `end` (see
+/// [`decode_zsh_line_into`]) ends with a continuation backslash. Returns
+/// `None` when more bytes are needed to decide.
+///
+/// The raw and the unmetafied forms usually agree, which only needs the end
+/// of the line; otherwise the whole line decides which form is used.
+fn zsh_line_continues(window: &[u8], end: usize, at_start: bool) -> Option<bool> {
+    let unmetafied = ends_with_backslash(window, end, at_start)?;
+    let raw = end.checked_sub(1).is_some_and(|last| window[last] == b'\\');
+    if unmetafied == raw {
+        return Some(raw);
     }
-    let total = run + 1;
-    if total.is_multiple_of(2) || total >= 3 {
-        Some(ZSH_META ^ 0x20)
+    let line = last_line(&window[..end], at_start)?;
+    Some(if zsh_line_is_raw(&window[line.start..end]) {
+        raw
     } else {
-        // A lone trailing `Meta` is dropped.
-        decoded_last_byte(rest)
+        unmetafied
+    })
+}
+
+/// Whether a Zsh history line is kept as is instead of being unmetafied:
+/// it contains a `Meta` byte and is valid UTF-8, but unmetafying it is not.
+fn zsh_line_is_raw(line: &[u8]) -> bool {
+    line.contains(&ZSH_META)
+        && std::str::from_utf8(line).is_ok()
+        && std::str::from_utf8(&unmetafy(line)).is_err()
+}
+
+/// Appends the decoded form of one Zsh history line (split at newline bytes
+/// of the file) to `output`: unmetafied, or the raw bytes when only they are
+/// valid UTF-8 (see the module documentation).
+fn decode_zsh_line_into(line: &[u8], output: &mut Vec<u8>) {
+    if zsh_line_is_raw(line) {
+        output.extend_from_slice(line);
+    } else {
+        unmetafy_into(line, output);
     }
 }
 
@@ -456,9 +484,10 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Splits Zsh history into raw entries. Like Zsh's `readhistline`, lines are
-/// split at every newline byte of the file; each line is then unmetafied (a
-/// lone `Meta` at its end is dropped) and continuation lines (a trailing
-/// backslash means "the command continues on the next line") are joined.
+/// split at every newline byte of the file; each line is then decoded (see
+/// [`decode_zsh_line_into`]; when unmetafied, a lone `Meta` at its end is
+/// dropped) and continuation lines (a trailing backslash means "the command
+/// continues on the next line") are joined.
 fn zsh_entries(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut entries = Vec::new();
     let mut current: Vec<u8> = Vec::new();
@@ -467,7 +496,7 @@ fn zsh_entries(bytes: &[u8]) -> Vec<Vec<u8>> {
         if !continuing {
             current.clear();
         }
-        unmetafy_into(line, &mut current);
+        decode_zsh_line_into(line, &mut current);
         if current.last() == Some(&b'\\') {
             current.pop();
             current.push(b'\n');
@@ -645,6 +674,29 @@ mod tests {
     }
 
     #[test]
+    fn keeps_raw_utf8_lines_that_unmetafying_would_corrupt() {
+        // Written by another tool: `テ` (e3 83 86) contains the `Meta` byte.
+        assert_eq!(
+            zsh("echo 漢字テスト\n: 1710000000:0;git commit -m テ\n".as_bytes()),
+            vec!["echo 漢字テスト", "git commit -m テ"]
+        );
+        // The same text as Zsh writes it (metafied) is unmetafied.
+        assert_eq!(zsh(b"echo \xe3\x83\xa3\x86\n"), vec!["echo \u{30c6}"]);
+        // Each line is decoded on its own, including continuation lines.
+        assert_eq!(
+            zsh(b"echo \xe3\x83\x86\\\n\xe3\x83\xa3\x86\nls\n"),
+            vec!["echo テ\nテ", "ls"]
+        );
+        // `Ã|` is valid UTF-8, while its unmetafied form (c3 5c) is not: the
+        // line is kept as is and does not continue.
+        assert_eq!(zsh("Ã|\nls\n".as_bytes()), vec!["Ã|", "ls"]);
+        // Lines invalid both ways are still skipped.
+        let history = History::parse(b"\xe3\x83\nok\n", HistoryFormat::Zsh);
+        assert_eq!(history.entries(), ["ok"]);
+        assert_eq!(history.invalid_entries(), 1);
+    }
+
+    #[test]
     fn skips_invalid_utf8_entries_without_losing_the_rest() {
         let history = History::parse(
             b"git status\nbad \xff\xfe line\ncargo test\n",
@@ -721,7 +773,7 @@ mod tests {
 
     #[test]
     fn reverse_scan_matches_forward_parse_on_examples() {
-        let examples: [&[u8]; 12] = [
+        let examples: [&[u8]; 16] = [
             b"",
             b"\n",
             b"\n\n",
@@ -734,6 +786,12 @@ mod tests {
             b"#1710000000\ngit status\n#1\n# c\n",
             b"- cmd: git status\n  when: 1\n  paths:\n    - /tmp\n- cmd: a\\nb\n",
             b"bad \xff\nok\n",
+            // Raw (non-metafied) UTF-8 with `Meta` bytes, written by other
+            // tools: `テ` is e3 83 86 and `Ã` c3 83.
+            "echo 漢字テスト\nls\n: 1:0;echo テ\n".as_bytes(),
+            "a テ\\\nb\nc\n".as_bytes(),
+            "x\nÃ|\ny\nÃ\\\nz\n".as_bytes(),
+            b"\xe3\x83\x86\\\n\xe3\x83\xa3\x86\n\xe3\x83\x86",
         ];
         for bytes in examples {
             for format in [HistoryFormat::Zsh, HistoryFormat::Bash, HistoryFormat::Fish] {
@@ -764,7 +822,7 @@ mod tests {
         // backslashes, `Meta` pairs (including `Meta` + `|` = `\` and
         // `Meta` + `*` = `\n`), extended prefixes, Fish records and escapes,
         // Bash timestamps and invalid UTF-8.
-        let pieces: [&[u8]; 20] = [
+        let pieces: [&[u8]; 22] = [
             b"\n",
             b"\n",
             b"\\",
@@ -785,6 +843,8 @@ mod tests {
             b"\xc4",
             b"\xff",
             b"\xc3\xa9",
+            "テ".as_bytes(),
+            "Ã".as_bytes(),
         ];
         let mut random = XorShift(0x2545_f491_4f6c_dd1d);
         for _ in 0..3000 {
@@ -799,16 +859,24 @@ mod tests {
     }
 
     #[test]
-    fn decoded_last_byte_matches_unmetafy() {
+    fn line_end_checks_match_full_decoding() {
         let mut random = XorShift(0x9e37_79b9_7f4a_7c15);
-        let alphabet = [ZSH_META, b'\\', b'|', b'a', 0xa3];
-        for _ in 0..5000 {
+        let alphabet = [ZSH_META, b'\\', b'|', b'a', 0xa3, 0xc3, 0xe3, 0x86];
+        for _ in 0..20_000 {
             let line = (0..random.below(7))
                 .map(|_| alphabet[random.below(alphabet.len())])
                 .collect::<Vec<_>>();
+            let window = [line.as_slice(), b"\n"].concat();
             assert_eq!(
-                decoded_last_byte(&line),
-                unmetafy(&line).last().copied(),
+                ends_with_backslash(&window, line.len(), true),
+                Some(unmetafy(&line).last() == Some(&b'\\')),
+                "{line:?}"
+            );
+            let mut decoded = Vec::new();
+            decode_zsh_line_into(&line, &mut decoded);
+            assert_eq!(
+                zsh_line_continues(&window, line.len(), true),
+                Some(decoded.last() == Some(&b'\\')),
                 "{line:?}"
             );
         }
