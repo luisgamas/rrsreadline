@@ -22,7 +22,7 @@ intentionally deferred because PSReadLine already provides this experience.
 | Bash 4.4+ on macOS (Homebrew) and Linux | Supported; tested in CI and with Bash 4.4 to 5.3. Bash 4.0 to 4.3 are untested |
 | Bash 3.2 shipped with macOS | Not supported |
 | Prebuilt binaries | macOS x86_64 and arm64; Linux x86_64 and aarch64 (static musl, no glibc dependency) |
-| Fish | Planned |
+| Fish 4.0+ on macOS and Linux | Supported; tested in CI (fish 4 from Homebrew and the fish-shell/release-4 PPA) and with fish 4.0, 4.3 and 4.9. Fish 3.x is not supported |
 | PowerShell/Windows | Deferred; PSReadLine is the recommended alternative |
 
 ## Goals
@@ -57,16 +57,20 @@ curl --fail --silent --show-error --location \
 
 Open a new terminal after installation. The installer adds an idempotent,
 marked block (`# >>> rrsreadline initialize >>>`) to `~/.zshrc` for Zsh,
-`~/.bashrc` for Bash on Linux, or `~/.bash_profile` for Bash on macOS. It
+`~/.bashrc` for Bash on Linux, or `~/.bash_profile` for Bash on macOS. For
+Fish it writes the same block to `~/.config/fish/conf.d/rrsreadline.fish`
+(under `$XDG_CONFIG_HOME` when it is set). It
 creates a `<startup-file>.rrsreadline.bak` backup before the first
-modification and never adds a second integration block. If the `bash` on
-`PATH` is older than Bash 4, the binary is installed but the startup file is
-left unchanged.
+modification and never adds a second integration block (for Fish, also not
+when `config.fish` already loads rrsreadline). If the `bash` on
+`PATH` is older than Bash 4, or `fish` is older than 4.0, the binary is
+installed but the startup file is left unchanged.
 
 Installer options:
 
-- `--shell zsh` or `--shell bash` when automatic detection is unavailable;
-  `--shell none` or `--no-config` to install only the binary.
+- `--shell zsh`, `--shell bash` or `--shell fish` when automatic
+  detection is unavailable; `--shell none` or `--no-config` to install only
+  the binary.
 - `RRSREADLINE_VERSION=vX.Y.Z` installs a specific release (releases up to
   v0.1.6 only have glibc Linux archives, which the installer picks
   automatically).
@@ -101,6 +105,7 @@ Or build a checkout and try it in the current session:
 ```sh
 cargo build --release
 eval "$(./target/release/rrsreadline init zsh)"   # or: init bash
+./target/release/rrsreadline init fish | source  # in fish
 ```
 
 ### Manual setup
@@ -111,6 +116,13 @@ frameworks and plugins:
 ```sh
 eval "$(rrsreadline init zsh)"    # ~/.zshrc
 eval "$(rrsreadline init bash)"   # ~/.bashrc (~/.bash_profile for macOS login shells)
+```
+
+For Fish, add this to `~/.config/fish/config.fish` or to a file in
+`~/.config/fish/conf.d/`:
+
+```fish
+rrsreadline init fish | source
 ```
 
 Use the absolute path of the binary if it is not on `PATH`. The generated
@@ -255,6 +267,52 @@ Details and side effects:
   Up/Down there run native history. Text typed in insert mode is inserted by
   the adapter, so `.` does not repeat it.
 
+## Fish
+
+The Fish adapter requires fish 4.0 or newer (fish 3.x prints a message and
+nothing is changed). Fish has no equivalent to Zsh's `POSTDISPLAY` and no hook
+that runs after each edit, so the adapter wraps key bindings and draws the
+list itself:
+
+- At the first prompt (after fish has loaded its key bindings, including
+  `fish_user_key_bindings`), every binding of the editing mode is wrapped: the
+  `default` mode, or `insert` with `fish_vi_key_bindings` or
+  `fish_hybrid_key_bindings`. The wrapper is a user binding that erases the
+  list, runs the key's original commands and draws the list for the new line.
+  Fish's presets are never modified; `bind --user` shows the wrappers. When
+  the bindings change (another key binding style, or a binding added later),
+  they are wrapped again at the next prompt and the previous user bindings
+  are restored first.
+- Up/Down, Enter, Tab and Escape (and other keys bound to `cancel`, like
+  Ctrl-G) act on the list when it is visible; otherwise they run the commands
+  they had before, for example `up-or-search` or a custom
+  `history-prefix-search-backward`. Tab with nothing highlighted opens fish's
+  completion pager, which replaces the list until it closes.
+- The list is drawn with terminal escapes below the line, limited to the rows
+  below the prompt (measured by running `fish_prompt` once per prompt) and
+  scrolling with the highlight. Rows use the same one-line rendering as the
+  other shells (`…`, ` ↵ `); accepting inserts the full command, and a
+  multi-line command becomes a multi-line line.
+- Executing a line, Ctrl-C and an empty Enter erase the list first. A
+  `fish_preexec` handler and a `fish_prompt` handler erase anything left
+  behind by a line that ended in another way.
+- History comes from the current session's file:
+  `$XDG_DATA_HOME/fish/<session>_history` (default
+  `~/.local/share/fish/fish_history`), where the session is `$fish_history`
+  (`fish` by default). Fish writes it after every command, so new commands
+  are suggested right away.
+- Fish's own autosuggestions (the grey text after the cursor) are turned off
+  (`set -g fish_autosuggestion_enabled 0`): they are computed in the
+  background and a long one would wrap onto the row where the list is drawn,
+  and the list already shows the same history. Set the variable back to `1`
+  after the `rrsreadline init fish | source` line to keep both.
+- A full repaint of the prompt (for example from an asynchronous prompt or a
+  `commandline -f repaint`) erases the list until the next key. A bracketed
+  paste is inserted by fish itself; the list follows at the next key.
+- In fish 4.0.0 to 4.0.8, a fish bug makes the generic binding loop when it
+  runs a shell command, so there the printable ASCII keys are wrapped one by
+  one and other characters update the list at the next key.
+
 ## Configuration
 
 Configuration is optional and shared by both shells. It is read from
@@ -291,6 +349,7 @@ when it finds errors. Pass the same history file the integration uses:
 ```sh
 rrsreadline doctor --shell zsh --history-file "$HISTFILE"
 rrsreadline doctor --shell bash --history-file "$HISTFILE"
+rrsreadline doctor --shell fish   # in fish
 ```
 
 Common issues:
@@ -320,13 +379,17 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo deny check   # requires cargo-deny
 ```
 
-On Unix systems, `cargo test` also runs Bash and Zsh integration tests in a
+On Unix systems, `cargo test` also runs Bash, Zsh and Fish integration tests in a
 pseudo-terminal and checks the rendered screen with the `vt100` terminal
 emulator. They run with a temporary `HOME` and a UTF-8 locale, independent of
 your own shell configuration. Zsh tests require `zsh` on `PATH`; Bash tests
 are skipped when the `bash` on `PATH` is older than 4.4, so put a Homebrew
-Bash first on `PATH` on macOS. The shared harness lives in
-`tests/common/mod.rs`.
+Bash first on `PATH` on macOS. Fish tests are skipped without fish 4.0 or
+newer on `PATH` (`brew install fish`, or the `ppa:fish-shell/release-4` PPA on
+Ubuntu); set `RRSREADLINE_TEST_FISH` to test another fish binary and
+`RRSREADLINE_REQUIRE_FISH=1` to fail instead of skipping, as CI does. The
+shared harness lives in `tests/common/mod.rs`; it answers the terminal
+queries fish sends at startup.
 
 ### Try it / Before-after showcase
 
@@ -340,6 +403,7 @@ and your real history are never modified:
 scripts/try.sh                          # this checkout, in Zsh
 scripts/try.sh --version v0.1.6         # a release, to compare in another window
 scripts/try.sh --shell bash --history demo
+scripts/try.sh --shell fish --history demo
 scripts/try.sh --command 'rrsreadline doctor'   # non-interactive
 ```
 

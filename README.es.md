@@ -23,7 +23,7 @@ deliberadamente pospuesto porque PSReadLine ya ofrece esta experiencia.
 | Bash 4.4+ en macOS (Homebrew) y Linux | Soportado; probado en CI y con Bash 4.4 a 5.3. Bash 4.0 a 4.3 no se han probado |
 | Bash 3.2 incluido con macOS | No soportado |
 | Binarios precompilados | macOS x86_64 y arm64; Linux x86_64 y aarch64 (musl estático, sin depender de glibc) |
-| Fish | Planeado |
+| Fish 4.0+ en macOS y Linux | Compatible; probado en CI (fish 4 de Homebrew y del PPA fish-shell/release-4) y con fish 4.0, 4.3 y 4.9. Fish 3.x no es compatible |
 | PowerShell/Windows | Pospuesto; PSReadLine es la alternativa recomendada |
 
 ## Objetivos
@@ -58,16 +58,20 @@ curl --fail --silent --show-error --location \
 
 Después abre una nueva terminal. El instalador añade un bloque idempotente y
 marcado (`# >>> rrsreadline initialize >>>`) a `~/.zshrc` para Zsh,
-`~/.bashrc` para Bash en Linux o `~/.bash_profile` para Bash en macOS. Antes
+`~/.bashrc` para Bash en Linux o `~/.bash_profile` para Bash en macOS. Para
+Fish escribe el mismo bloque en `~/.config/fish/conf.d/rrsreadline.fish` (bajo
+`$XDG_CONFIG_HOME` si está definido). Antes
 de la primera modificación crea una copia de respaldo en
 `<archivo-de-inicio>.rrsreadline.bak` y nunca añade un segundo bloque de
-integración. Si el `bash` del `PATH` es anterior a Bash 4, instala el binario
-pero no modifica el archivo de inicio.
+integración (en Fish, tampoco si `config.fish` ya carga rrsreadline). Si el
+`bash` del `PATH` es anterior a Bash 4, o `fish` es anterior a 4.0, instala el
+binario pero no modifica el archivo de inicio.
 
 Opciones del instalador:
 
-- `--shell zsh` o `--shell bash` si la detección automática no está
-  disponible; `--shell none` o `--no-config` para instalar solo el binario.
+- `--shell zsh`, `--shell bash` o `--shell fish` si la detección
+  automática no está disponible; `--shell none` o `--no-config` para
+  instalar solo el binario.
 - `RRSREADLINE_VERSION=vX.Y.Z` instala una versión específica (las versiones
   hasta v0.1.6 solo tienen archivos Linux con glibc, que el instalador elige
   automáticamente).
@@ -103,6 +107,7 @@ O compilar una copia local y probarla en la sesión actual:
 ```sh
 cargo build --release
 eval "$(./target/release/rrsreadline init zsh)"   # o: init bash
+./target/release/rrsreadline init fish | source  # en fish
 ```
 
 ### Configuración manual
@@ -113,6 +118,13 @@ después de frameworks y plugins:
 ```sh
 eval "$(rrsreadline init zsh)"    # ~/.zshrc
 eval "$(rrsreadline init bash)"   # ~/.bashrc (~/.bash_profile para shells de login en macOS)
+```
+
+En Fish, añade esto a `~/.config/fish/config.fish` o a un archivo de
+`~/.config/fish/conf.d/`:
+
+```fish
+rrsreadline init fish | source
 ```
 
 Usa la ruta absoluta del binario si no está en el `PATH`. El script generado
@@ -266,6 +278,56 @@ Detalles y efectos secundarios:
   escrito en modo de inserción lo inserta el adaptador, así que `.` no lo
   repite.
 
+## Fish
+
+El adaptador de Fish requiere fish 4.0 o posterior (fish 3.x muestra un
+mensaje y no se modifica nada). Fish no tiene un equivalente a `POSTDISPLAY` de
+Zsh ni un hook que se ejecute tras cada edición, así que el adaptador envuelve
+las asignaciones de teclas y dibuja la lista él mismo:
+
+- En el primer prompt (cuando fish ya cargó sus asignaciones, incluida
+  `fish_user_key_bindings`) se envuelven todas las asignaciones del modo de
+  edición: el modo `default`, o `insert` con `fish_vi_key_bindings` o
+  `fish_hybrid_key_bindings`. El envoltorio es una asignación de usuario que
+  borra la lista, ejecuta los comandos originales de la tecla y dibuja la
+  lista para la línea nueva. Las asignaciones predeterminadas (*presets*) de
+  fish nunca se modifican; `bind --user` muestra los envoltorios. Cuando las
+  asignaciones cambian (otro estilo de teclas o una asignación añadida
+  después), se vuelven a envolver en el siguiente prompt, restaurando antes
+  las asignaciones de usuario anteriores.
+- Up/Down, Enter, Tab y Escape (y otras teclas asignadas a `cancel`, como
+  Ctrl-G) actúan sobre la lista cuando está visible; si no, ejecutan los
+  comandos que tenían antes, por ejemplo `up-or-search` o un
+  `history-prefix-search-backward` propio. Tab sin elemento resaltado abre el
+  paginador de completado de fish, que sustituye a la lista hasta cerrarse.
+- La lista se dibuja con secuencias de escape debajo de la línea, limitada a
+  las filas que quedan bajo el prompt (que se mide ejecutando `fish_prompt`
+  una vez por prompt) y se desplaza con el elemento resaltado. Las filas usan
+  la misma representación de una línea que en los otros shells (`…`, ` ↵ `);
+  al aceptar se inserta el comando completo, y un comando multilínea queda
+  como una línea de varias filas.
+- Ejecutar una línea, Ctrl-C y un Enter vacío borran antes la lista. Un
+  manejador de `fish_preexec` y otro de `fish_prompt` borran lo que quede si
+  la línea termina de otra forma.
+- El historial es el archivo de la sesión actual:
+  `$XDG_DATA_HOME/fish/<sesión>_history` (por defecto
+  `~/.local/share/fish/fish_history`), donde la sesión es `$fish_history`
+  (`fish` por defecto). Fish lo escribe tras cada comando, así que los
+  comandos nuevos se sugieren enseguida.
+- Las autosugerencias propias de fish (el texto gris tras el cursor) se
+  desactivan (`set -g fish_autosuggestion_enabled 0`): se calculan en segundo
+  plano y una larga pasaría a la fila donde se dibuja la lista, que ya muestra
+  el mismo historial. Vuelve a poner la variable a `1` después de la línea
+  `rrsreadline init fish | source` para conservar ambas.
+- Un redibujado completo del prompt (por ejemplo, de un prompt asíncrono o de
+  `commandline -f repaint`) borra la lista hasta la siguiente tecla. Un pegado
+  con *bracketed paste* lo inserta el propio fish; la lista se actualiza con
+  la siguiente tecla.
+- En fish 4.0.0 a 4.0.8, un error de fish hace que la asignación genérica
+  entre en un bucle si ejecuta un comando del shell, así que ahí se envuelven
+  una a una las teclas ASCII imprimibles, y los demás caracteres actualizan la
+  lista con la siguiente tecla.
+
 ## Configuración
 
 La configuración es opcional y común a ambos shells. Se lee desde
@@ -305,6 +367,7 @@ que usa la integración:
 ```sh
 rrsreadline doctor --shell zsh --history-file "$HISTFILE"
 rrsreadline doctor --shell bash --history-file "$HISTFILE"
+rrsreadline doctor --shell fish   # en fish
 ```
 
 Problemas frecuentes:
@@ -334,13 +397,18 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo deny check   # requiere cargo-deny
 ```
 
-En sistemas Unix, `cargo test` también ejecuta pruebas de integración de Bash y
-Zsh en un pseudo-terminal y comprueba la pantalla renderizada con el emulador
+En sistemas Unix, `cargo test` también ejecuta pruebas de integración de Bash,
+Zsh y Fish en un pseudo-terminal y comprueba la pantalla renderizada con el emulador
 de terminal `vt100`. Se ejecutan con un `HOME` temporal y un locale UTF-8,
 independientes de tu propia configuración de shell. Las pruebas de Zsh
 requieren `zsh` en el `PATH`; las de Bash se omiten si el `bash` del `PATH` es
 anterior a 4.4, así que en macOS pon un Bash de Homebrew primero en el `PATH`.
-El arnés compartido está en `tests/common/mod.rs`.
+Las de Fish se omiten si no hay fish 4.0 o posterior en el `PATH` (`brew install
+fish`, o el PPA `ppa:fish-shell/release-4` en Ubuntu); `RRSREADLINE_TEST_FISH`
+elige otro binario de fish y `RRSREADLINE_REQUIRE_FISH=1` hace que fallen en
+lugar de omitirse, como en CI. El arnés compartido está en
+`tests/common/mod.rs`; responde a las consultas que fish envía a la terminal al
+arrancar.
 
 ### Probarlo / Comparativa antes y después
 
@@ -354,6 +422,7 @@ instalado, tus archivos de arranque ni tu historial real:
 scripts/try.sh                          # este checkout, en Zsh
 scripts/try.sh --version v0.1.6         # una release, para comparar en otra ventana
 scripts/try.sh --shell bash --history demo
+scripts/try.sh --shell fish --history demo
 scripts/try.sh --command 'rrsreadline doctor'   # no interactivo
 ```
 
