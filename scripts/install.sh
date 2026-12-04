@@ -71,6 +71,9 @@ fi
 os=$(uname -s)
 arch=$(uname -m)
 
+# Linux releases ship static musl binaries. Releases up to v0.1.6 only
+# contain glibc builds, so their archive name is kept as a fallback.
+fallback_target=
 case "$os:$arch" in
     Darwin:x86_64)
         target="x86_64-apple-darwin"
@@ -79,10 +82,12 @@ case "$os:$arch" in
         target="aarch64-apple-darwin"
         ;;
     Linux:x86_64 | Linux:amd64)
-        target="x86_64-unknown-linux-gnu"
+        target="x86_64-unknown-linux-musl"
+        fallback_target="x86_64-unknown-linux-gnu"
         ;;
     Linux:aarch64 | Linux:arm64)
-        target="aarch64-unknown-linux-gnu"
+        target="aarch64-unknown-linux-musl"
+        fallback_target="aarch64-unknown-linux-gnu"
         ;;
     *)
         printf 'rrsreadline: no prebuilt binary for %s/%s.\n' "$os" "$arch" >&2
@@ -97,30 +102,56 @@ else
     download_base="https://github.com/$repository/releases/download/$version"
 fi
 
-archive="rrsreadline-$target.tar.gz"
 temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/rrsreadline-install.XXXXXX")
 trap 'rm -rf "$temporary_dir"' EXIT HUP INT TERM
+checksums="$temporary_dir/rrsreadline-checksums.txt"
+
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    printf '%s\n' 'rrsreadline: sha256sum or shasum is required.' >&2
+    exit 1
+fi
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+curl --fail --silent --show-error --location \
+    "$download_base/rrsreadline-checksums.txt" \
+    --output "$checksums"
+
+expected_checksum_for() {
+    awk -v archive="$1" '$2 == archive { print $1; exit }' "$checksums"
+}
+
+# The checksum list names every archive of the release, so it decides which
+# archive to download without probing URLs.
+archive="rrsreadline-$target.tar.gz"
+expected_checksum=$(expected_checksum_for "$archive")
+if [ -z "$expected_checksum" ] && [ -n "$fallback_target" ]; then
+    fallback_archive="rrsreadline-$fallback_target.tar.gz"
+    fallback_checksum=$(expected_checksum_for "$fallback_archive")
+    if [ -n "$fallback_checksum" ]; then
+        target=$fallback_target
+        archive=$fallback_archive
+        expected_checksum=$fallback_checksum
+    fi
+fi
+if [ -z "$expected_checksum" ]; then
+    printf 'rrsreadline: the %s release has no archive for %s.\n' "$version" "$target" >&2
+    exit 1
+fi
 
 printf 'Downloading rrsreadline for %s...\n' "$target"
 curl --fail --silent --show-error --location \
     "$download_base/$archive" \
     --output "$temporary_dir/$archive"
-curl --fail --silent --show-error --location \
-    "$download_base/rrsreadline-checksums.txt" \
-    --output "$temporary_dir/rrsreadline-checksums.txt"
 
-if command -v sha256sum >/dev/null 2>&1; then
-    actual_checksum=$(sha256sum "$temporary_dir/$archive" | awk '{print $1}')
-elif command -v shasum >/dev/null 2>&1; then
-    actual_checksum=$(shasum -a 256 "$temporary_dir/$archive" | awk '{print $1}')
-else
-    printf '%s\n' 'rrsreadline: sha256sum or shasum is required.' >&2
-    exit 1
-fi
-
-expected_checksum=$(awk -v archive="$archive" '$2 == archive { print $1; exit }' \
-    "$temporary_dir/rrsreadline-checksums.txt")
-if [ -z "$expected_checksum" ] || [ "$actual_checksum" != "$expected_checksum" ]; then
+actual_checksum=$(sha256_of "$temporary_dir/$archive")
+if [ "$actual_checksum" != "$expected_checksum" ]; then
     printf '%s\n' 'rrsreadline: checksum verification failed.' >&2
     exit 1
 fi
