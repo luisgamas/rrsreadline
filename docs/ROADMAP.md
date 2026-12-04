@@ -51,7 +51,7 @@
 - [x] Sin trampa `DEBUG`; `PROMPT_COMMAND` encadenado (cadena o array).
 - [x] *Bracketed paste*, ráfagas de teclas y entrada UTF-8.
 - [ ] Modo de comandos de vi.
-- [ ] Comprobar la versión mínima (4.4) en el script generado y en el
+- [x] Comprobar la versión mínima (4.4) en el script generado y en el
       instalador.
 - [ ] Ancho de visualización de caracteres anchos.
 

@@ -209,14 +209,12 @@ configure_shell() {
             config_file="$home_dir/.zshrc"
             ;;
         bash)
-            bash_major=$(bash -c 'printf "%s" "${BASH_VERSINFO[0]}"' 2>/dev/null || printf '0')
-            case "$bash_major" in
-                0|1|2|3)
-                    printf '%s\n' 'rrsreadline: Bash 4 or newer is required for shell integration.' >&2
-                    printf '%s\n' 'The binary was installed, but the Bash startup file was not changed.' >&2
-                    return
-                    ;;
-            esac
+            # The Bash adapter needs Bash 4.4+ (writable READLINE_LINE, ${PS1@P}).
+            if ! bash -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))' >/dev/null 2>&1; then
+                printf '%s\n' 'rrsreadline: Bash 4.4 or newer is required for shell integration.' >&2
+                printf '%s\n' 'The binary was installed, but the Bash startup file was not changed.' >&2
+                return
+            fi
             if [ "$os" = Darwin ]; then
                 config_file="$home_dir/.bash_profile"
             else

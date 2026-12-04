@@ -78,7 +78,7 @@ fn wait_for_list(session: &mut ShellSession, line: &str, expected: &[&str]) -> V
 macro_rules! require_bash4 {
     () => {
         if !supports_writable_readline_line() {
-            eprintln!("skipping Bash integration test: Bash 4+ is required");
+            eprintln!("skipping Bash integration test: Bash 4.4+ is required");
             return;
         }
     };
@@ -677,8 +677,9 @@ fn calls(session: &ShellSession) -> usize {
         .unwrap_or(0)
 }
 
+/// The adapter requires Bash 4.4+, matching the guard in the generated script.
 fn supports_writable_readline_line() -> bool {
-    bash_at_least(4, 0)
+    bash_at_least(4, 4)
 }
 
 fn bash_at_least(major: u32, minor: u32) -> bool {

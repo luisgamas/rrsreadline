@@ -196,7 +196,8 @@ El adaptador de Bash requiere Bash 4.4 o posterior porque utiliza `bind -x`
 con las variables modificables `READLINE_LINE` y `READLINE_POINT` y expande el
 prompt con `${PS1@P}`. Se prueba con Bash 4.4, 5.0, 5.1, 5.2 y 5.3; las
 versiones 4.0 a 4.3 no se han probado. El Bash 3.2 incluido con macOS es
-demasiado antiguo. Instala una versión actual con Homebrew y úsala como shell:
+demasiado antiguo: el script generado muestra un aviso y no modifica nada, y
+el instalador no toca el archivo de inicio de Bash. Instala una versión actual con Homebrew y úsala como shell:
 
 ```sh
 brew install bash
@@ -305,7 +306,7 @@ Zsh en un pseudo-terminal y comprueba la pantalla renderizada con el emulador
 de terminal `vt100`. Se ejecutan con un `HOME` temporal y un locale UTF-8,
 independientes de tu propia configuración de shell. Las pruebas de Zsh
 requieren `zsh` en el `PATH`; las de Bash se omiten si el `bash` del `PATH` es
-anterior a 4.0, así que en macOS pon un Bash de Homebrew primero en el `PATH`.
+anterior a 4.4, así que en macOS pon un Bash de Homebrew primero en el `PATH`.
 El arnés compartido está en `tests/common/mod.rs`.
 
 GitHub Actions ejecuta estas comprobaciones en Ubuntu y macOS (con Bash de
