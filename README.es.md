@@ -104,8 +104,10 @@ Fish escribe el mismo bloque en `~/.config/fish/conf.d/rrsreadline.fish` (bajo
 `$XDG_CONFIG_HOME` si está definido). Antes de la primera modificación crea
 una copia de respaldo en `<archivo-de-inicio>.rrsreadline.bak` y nunca añade
 un segundo bloque de integración (en Fish, tampoco si `config.fish` ya carga
-rrsreadline). Si el `bash` del `PATH` es anterior a Bash 4.4, o `fish` es
-anterior a 4.0, instala el binario pero no modifica el archivo de inicio.
+rrsreadline). Si el `bash` del `PATH` es anterior a Bash 4.4, `fish` es
+anterior a 4.0, o la versión descargada no admite ese shell (`rrsreadline init
+<shell>` falla, por ejemplo Fish con v0.1.6), instala el binario pero no
+modifica el archivo de inicio.
 
 Opciones del instalador:
 
@@ -113,7 +115,8 @@ Opciones del instalador:
   (`--shell auto`, la predeterminada) no está disponible; `--shell none` o
   `--no-config` para instalar solo el binario. `--shell fish` necesita una
   versión con el adaptador de Fish, que v0.1.6 no tiene (consulta
-  [Fish](#fish)).
+  [Fish](#fish)); con v0.1.6 el instalador omite la configuración de Fish en
+  lugar de escribir una que falle.
 - `RRSREADLINE_VERSION=vX.Y.Z` instala una versión específica (las versiones
   hasta v0.1.6 solo tienen archivos Linux con glibc, que el instalador elige
   automáticamente).

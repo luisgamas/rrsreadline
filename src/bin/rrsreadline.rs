@@ -150,10 +150,7 @@ fn run(command: Command) -> i32 {
         Command::Version => print_text(&format!("rrsreadline {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Help => print_text(&help_text()),
         Command::Init(Shell::Zsh) => print_text(&zsh::generate()),
-        Command::Init(Shell::Bash) => {
-            let loaded = config::load(&Environment::from_process());
-            print_text(&bash::generate(&loaded.config))
-        }
+        Command::Init(Shell::Bash) => print_text(&bash::generate()),
         Command::Init(Shell::Fish) => print_text(&fish::generate()),
         Command::Suggest { options, query } => match suggest(&options, &query) {
             Ok(()) => 0,
