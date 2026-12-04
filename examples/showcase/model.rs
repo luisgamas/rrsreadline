@@ -22,6 +22,7 @@ pub mod keys {
     pub const BACKSPACE: &[u8] = b"\x7f";
     pub const CTRL_C: &[u8] = b"\x03";
     pub const CTRL_G: &[u8] = b"\x07";
+    pub const CTRL_U: &[u8] = b"\x15";
     pub const F2: &[u8] = b"\x1b[12~";
 }
 
@@ -32,6 +33,9 @@ pub enum Shell {
     Zsh,
     /// `bash --norc --noprofile -i` (4.4 or newer) in a pseudo-terminal.
     Bash,
+    /// `fish -i` (4.0 or newer) in a pseudo-terminal, configured by a
+    /// `config.fish` in the session's temporary `HOME`.
+    Fish,
     /// The binary run directly; each step is one command line.
     Cli,
 }
@@ -42,6 +46,7 @@ impl Shell {
         match self {
             Shell::Zsh => "demo% ",
             Shell::Bash => "demo$ ",
+            Shell::Fish => "demo> ",
             Shell::Cli => "$ ",
         }
     }
@@ -50,7 +55,18 @@ impl Shell {
         match self {
             Shell::Zsh => "Zsh",
             Shell::Bash => "Bash",
+            Shell::Fish => "Fish",
             Shell::Cli => "CLI",
+        }
+    }
+
+    /// The heading of the summary table group the scenarios belong to.
+    pub fn group(self) -> &'static str {
+        match self {
+            Shell::Zsh => "Zsh",
+            Shell::Bash => "Bash",
+            Shell::Fish => "Fish",
+            Shell::Cli => "Núcleo y CLI",
         }
     }
 
@@ -59,19 +75,28 @@ impl Shell {
     pub fn history_file(self) -> &'static str {
         match self {
             Shell::Bash => ".bash_history",
+            Shell::Fish => ".local/share/fish/fish_history",
             Shell::Zsh | Shell::Cli => ".zsh_history",
         }
     }
 }
 
 pub type Predicate = Box<dyn Fn(&Screen) -> bool>;
+/// Writes the contents of a generated history file.
+pub type HistoryGenerator = fn() -> Vec<u8>;
+/// Compares the screen of one side (first argument) with the screen of the
+/// other side at the same step (second argument).
+pub type VersusPredicate = Box<dyn Fn(&Screen, &Screen) -> bool>;
 
 /// What a step does.
 pub enum Action {
-    /// Bytes written to the terminal (Zsh/Bash scenarios).
+    /// Bytes written to the terminal (shell scenarios).
     Keys(Vec<u8>),
     /// Arguments passed to the binary (CLI scenarios).
     Run(Vec<String>),
+    /// A `sh -c` command line in which `rrsreadline` runs the binary under
+    /// test (CLI scenarios), for pipelines such as `doctor | head -1`.
+    Sh(String),
 }
 
 /// When a step is considered finished, before its screen is captured.
@@ -84,11 +109,20 @@ pub enum Ready {
     Pause(Duration),
 }
 
+/// How a [`Check`] decides.
+pub enum CheckKind {
+    /// Looks at the screen of one side.
+    Screen(Predicate),
+    /// Compares both sides (for example, timings); evaluated once both
+    /// binaries have run.
+    Versus(VersusPredicate),
+}
+
 /// The improvement a step demonstrates: the "after" binary must satisfy it
 /// and the "before" binary is expected not to.
 pub struct Check {
     pub description: String,
-    pub predicate: Predicate,
+    pub kind: CheckKind,
 }
 
 pub struct Step {
@@ -97,6 +131,11 @@ pub struct Step {
     pub ready: Ready,
     pub timeout: Duration,
     pub expect: Option<Check>,
+    /// CLI steps: run with standard output connected to a pipe whose
+    /// reading end is already closed (like `| head -1` once `head` exited).
+    pub closed_stdout: bool,
+    /// CLI steps: run the command this many times and show the median time.
+    pub timed_runs: u32,
 }
 
 /// Default time a step may take before it is marked as timed out.
@@ -105,24 +144,50 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(6);
 impl Step {
     /// Sends `keys` to the shell.
     pub fn keys(caption: &str, keys: impl AsRef<[u8]>) -> Self {
-        Self {
-            caption: caption.to_owned(),
-            action: Action::Keys(keys.as_ref().to_vec()),
-            ready: Ready::Settle,
-            timeout: STEP_TIMEOUT,
-            expect: None,
-        }
+        Self::new(caption, Action::Keys(keys.as_ref().to_vec()), STEP_TIMEOUT)
     }
 
     /// Runs the binary with `args` (CLI scenarios).
     pub fn run(caption: &str, args: &[&str]) -> Self {
+        Self::new(
+            caption,
+            Action::Run(args.iter().map(|arg| (*arg).to_owned()).collect()),
+            Duration::from_secs(10),
+        )
+    }
+
+    /// Runs `command` with `sh -c`; `rrsreadline` in it is the binary under
+    /// test (CLI scenarios).
+    pub fn sh(caption: &str, command: &str) -> Self {
+        Self::new(
+            caption,
+            Action::Sh(command.to_owned()),
+            Duration::from_secs(10),
+        )
+    }
+
+    fn new(caption: &str, action: Action, timeout: Duration) -> Self {
         Self {
             caption: caption.to_owned(),
-            action: Action::Run(args.iter().map(|arg| (*arg).to_owned()).collect()),
+            action,
             ready: Ready::Settle,
-            timeout: Duration::from_secs(10),
+            timeout,
             expect: None,
+            closed_stdout: false,
+            timed_runs: 0,
         }
+    }
+
+    /// CLI steps: standard output is a pipe nobody reads any more.
+    pub fn closed_stdout(mut self) -> Self {
+        self.closed_stdout = true;
+        self
+    }
+
+    /// CLI steps: runs the command `runs` times and shows the median time.
+    pub fn timed(mut self, runs: u32) -> Self {
+        self.timed_runs = runs.max(1);
+        self
     }
 
     /// Waits until `predicate` holds before capturing the screen.
@@ -149,7 +214,22 @@ impl Step {
     ) -> Self {
         self.expect = Some(Check {
             description: description.to_owned(),
-            predicate: Box::new(predicate),
+            kind: CheckKind::Screen(Box::new(predicate)),
+        });
+        self
+    }
+
+    /// Like [`Step::expect`], but the predicate compares this side's screen
+    /// (first argument) with the other side's (second argument). The
+    /// "before" side is checked with the arguments swapped.
+    pub fn expect_versus(
+        mut self,
+        description: &str,
+        predicate: impl Fn(&Screen, &Screen) -> bool + 'static,
+    ) -> Self {
+        self.expect = Some(Check {
+            description: description.to_owned(),
+            kind: CheckKind::Versus(Box::new(predicate)),
         });
         self
     }
@@ -164,6 +244,9 @@ pub struct Scenario {
     pub after_summary: &'static str,
     pub shell: Shell,
     pub history: Vec<u8>,
+    /// A history too large to keep in the scenario list: a description for
+    /// the report and the function that writes it when the scenario runs.
+    pub generated_history: Option<(&'static str, HistoryGenerator)>,
     pub config: Option<&'static str>,
     pub env: Vec<(&'static str, &'static str)>,
     pub rows: u16,
@@ -187,6 +270,7 @@ impl Scenario {
             after_summary: "",
             shell,
             history: Vec::new(),
+            generated_history: None,
             config: None,
             env: Vec::new(),
             rows: 12,
@@ -213,6 +297,24 @@ impl Scenario {
     pub fn history(mut self, contents: impl AsRef<[u8]>) -> Self {
         self.history = contents.as_ref().to_vec();
         self
+    }
+
+    /// A history generated when the scenario runs (see `generated_history`).
+    pub fn generated_history(
+        mut self,
+        description: &'static str,
+        generate: HistoryGenerator,
+    ) -> Self {
+        self.generated_history = Some((description, generate));
+        self
+    }
+
+    /// The history file contents.
+    pub fn history_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self.generated_history {
+            Some((_, generate)) => std::borrow::Cow::Owned(generate()),
+            None => std::borrow::Cow::Borrowed(&self.history),
+        }
     }
 
     /// `~/.config/rrsreadline/config.toml`.
@@ -355,4 +457,31 @@ impl Screen {
         self.last_row()
             .is_some_and(|row| self.rows[row] == self.prompt.trim_end())
     }
+
+    /// The median time of a timed CLI step, in milliseconds.
+    pub fn median_ms(&self) -> Option<f64> {
+        self.rows.iter().find_map(|row| {
+            row.strip_prefix(TIMING_PREFIX)?
+                .split(' ')
+                .next()?
+                .replace(',', ".")
+                .parse()
+                .ok()
+        })
+    }
+
+    /// The exit code shown by a CLI step.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.rows.iter().find_map(|row| {
+            row.strip_prefix(EXIT_PREFIX)?
+                .strip_suffix(')')?
+                .parse()
+                .ok()
+        })
+    }
 }
+
+/// How a timed CLI step reports its median time: `PREFIX 12.3 ms ...`.
+pub const TIMING_PREFIX: &str = "(tiempo: mediana ";
+/// How a CLI step reports its exit code: `PREFIX 0)`.
+pub const EXIT_PREFIX: &str = "(código de salida: ";

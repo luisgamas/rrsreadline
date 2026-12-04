@@ -6,7 +6,10 @@
 //! timed out, so an old binary that behaves differently cannot hang the run.
 
 use crate::common::{DEFAULT_LOCALE, ShellOptions, ShellSession, shell_single_quote};
-use crate::model::{Action, Cell, Color, Ready, Scenario, Screen, Shell, Step};
+use crate::model::{
+    Action, Cell, CheckKind, Color, EXIT_PREFIX, Ready, Scenario, Screen, Shell, Step,
+    TIMING_PREFIX,
+};
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -33,6 +36,7 @@ pub enum Side {
 pub struct Programs {
     pub zsh: Option<PathBuf>,
     pub bash: Option<PathBuf>,
+    pub fish: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +86,7 @@ pub fn run(scenario: &Scenario, binary: &Path, side: Side, programs: &Programs) 
     let shell_program = match scenario.shell {
         Shell::Zsh => programs.zsh.as_deref(),
         Shell::Bash => programs.bash.as_deref(),
+        Shell::Fish => programs.fish.as_deref(),
         Shell::Cli => return run_cli(scenario, binary),
     };
     let Some(shell_program) = shell_program else {
@@ -106,14 +111,34 @@ pub fn missing_shell(shell: Shell) -> String {
     match shell {
         Shell::Zsh => "zsh no está instalado".to_owned(),
         Shell::Bash => "se necesita Bash 4.4 o posterior".to_owned(),
+        Shell::Fish => "fish no instalado (se necesita fish 4.0 o posterior)".to_owned(),
         Shell::Cli => String::new(),
+    }
+}
+
+/// Evaluates the [`CheckKind::Versus`] checks, which need both sides.
+pub fn apply_versus(scenario: &Scenario, before: &mut [Capture], after: &mut [Capture]) {
+    for (index, step) in scenario.steps.iter().enumerate() {
+        let Some(CheckKind::Versus(predicate)) = step.expect.as_ref().map(|check| &check.kind)
+        else {
+            continue;
+        };
+        let (Some(old), Some(new)) = (before[index].screen.clone(), after[index].screen.clone())
+        else {
+            continue;
+        };
+        before[index].expect_met = Some(predicate(&old, &new));
+        after[index].expect_met = Some(predicate(&new, &old));
     }
 }
 
 fn run_pty(scenario: &Scenario, binary: &Path, side: Side, shell_program: &Path) -> Vec<Capture> {
     let program = shell_program.to_string_lossy().into_owned();
+    let binary = shell_single_quote(&binary.to_string_lossy());
+    let history = scenario.history_bytes();
     let argv = match scenario.shell {
         Shell::Zsh => vec![program, "-f".to_owned()],
+        Shell::Fish => vec![program, "-i".to_owned()],
         _ => vec![
             program,
             "--norc".to_owned(),
@@ -125,32 +150,52 @@ fn run_pty(scenario: &Scenario, binary: &Path, side: Side, shell_program: &Path)
     if let Some(config) = scenario.config {
         options = options.config(config);
     }
+    if scenario.shell == Shell::Fish {
+        // Fish reads its configuration at startup: write it (and the
+        // history, always valid UTF-8 in Fish scenarios) before spawning.
+        let config = format!(
+            "set -g fish_greeting\n\
+             function fish_prompt; printf 'demo> '; end\n\
+             {prelude}{binary} init fish | source\n\
+             {epilogue}printf '\\033[H\\033[2J\\033[3J'\n",
+            prelude = with_newline(scenario.prelude),
+            epilogue = with_newline(scenario.epilogue),
+        );
+        options = options
+            .env_in_home("XDG_CONFIG_HOME", ".config")
+            .env_in_home("XDG_DATA_HOME", ".local/share")
+            .file(".config/fish/config.fish", config)
+            .file(
+                scenario.shell.history_file(),
+                String::from_utf8_lossy(&history).into_owned(),
+            );
+    }
     for (key, value) in &scenario.env {
         options = options.env(*key, *value);
     }
     let mut session = options.spawn();
-    let history = session.home().join(scenario.shell.history_file());
-    if let Err(error) = std::fs::write(&history, &scenario.history) {
-        let status = Status::Failed(format!("no se pudo escribir el historial: {error}"));
-        return scenario
-            .steps
-            .iter()
-            .map(|_| Capture::without_screen(status.clone()))
-            .collect();
+    if scenario.shell != Shell::Fish {
+        let path = session.home().join(scenario.shell.history_file());
+        if let Err(error) = std::fs::write(&path, &history) {
+            let status = Status::Failed(format!("no se pudo escribir el historial: {error}"));
+            return scenario
+                .steps
+                .iter()
+                .map(|_| Capture::without_screen(status.clone()))
+                .collect();
+        }
+        let (prompt, init) = match scenario.shell {
+            Shell::Zsh => ("PROMPT='demo%% '", "zsh"),
+            _ => ("PS1='demo\\$ '", "bash"),
+        };
+        let setup = format!(
+            "{prelude}{prompt}\neval \"$({binary} init {init})\"\n\
+             {epilogue}printf '\\033[H\\033[2J\\033[3J'\n",
+            prelude = with_newline(scenario.prelude),
+            epilogue = with_newline(scenario.epilogue),
+        );
+        session.send(setup.as_bytes());
     }
-
-    let binary = shell_single_quote(&binary.to_string_lossy());
-    let (prompt, init) = match scenario.shell {
-        Shell::Zsh => ("PROMPT='demo%% '", "zsh"),
-        _ => ("PS1='demo\\$ '", "bash"),
-    };
-    let setup = format!(
-        "{prelude}{prompt}\neval \"$({binary} init {init})\"\n\
-         {epilogue}printf '\\033[H\\033[2J\\033[3J'\n",
-        prelude = with_newline(scenario.prelude),
-        epilogue = with_newline(scenario.epilogue),
-    );
-    session.send(setup.as_bytes());
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while !session.output().contains(CLEAR) {
         if Instant::now() >= deadline {
@@ -239,7 +284,7 @@ fn run_step(session: &mut ShellSession, scenario: &Scenario, step: &Step, side: 
         status = Status::NoResponse;
     }
     let screen = capture(session, scenario);
-    let expect_met = step.expect.as_ref().map(|check| (check.predicate)(&screen));
+    let expect_met = screen_check(step, &screen);
     Capture {
         screen: Some(screen),
         status,
@@ -307,6 +352,15 @@ fn color(color: vt100::Color) -> Color {
     }
 }
 
+/// Whether a [`CheckKind::Screen`] expectation holds; `None` for steps
+/// without one (or with a [`CheckKind::Versus`] one, see [`apply_versus`]).
+fn screen_check(step: &Step, screen: &Screen) -> Option<bool> {
+    match step.expect.as_ref().map(|check| &check.kind) {
+        Some(CheckKind::Screen(predicate)) => Some(predicate(screen)),
+        _ => None,
+    }
+}
+
 fn run_cli(scenario: &Scenario, binary: &Path) -> Vec<Capture> {
     let home = std::env::temp_dir().join(format!(
         "rrsreadline-showcase-{}-{}",
@@ -315,7 +369,12 @@ fn run_cli(scenario: &Scenario, binary: &Path) -> Vec<Capture> {
     ));
     let _ = std::fs::remove_dir_all(&home);
     let prepared = std::fs::create_dir_all(home.join(".config/rrsreadline"))
-        .and_then(|()| std::fs::write(home.join(Shell::Cli.history_file()), &scenario.history))
+        .and_then(|()| {
+            std::fs::write(
+                home.join(Shell::Cli.history_file()),
+                scenario.history_bytes(),
+            )
+        })
         .and_then(|()| match scenario.config {
             Some(config) => std::fs::write(home.join(".config/rrsreadline/config.toml"), config),
             None => Ok(()),
@@ -336,15 +395,36 @@ fn run_cli(scenario: &Scenario, binary: &Path) -> Vec<Capture> {
     captures
 }
 
+/// Shows the record separators of `suggest --null --display-width`:
+/// NUL ends a line as `␀` and the unit separator becomes `␟`.
+fn visible_separators(text: &str) -> String {
+    text.replace('\u{1f}', "␟").replace('\0', "␀\n")
+}
+
 fn run_cli_step(scenario: &Scenario, step: &Step, binary: &Path, home: &Path) -> Capture {
-    let Action::Run(args) = &step.action else {
-        return Capture::without_screen(Status::Failed(
-            "un paso de teclado en un escenario de CLI".to_owned(),
-        ));
+    let (shown, mut command) = match &step.action {
+        Action::Run(args) => {
+            let mut command = Command::new(binary);
+            command.args(args);
+            (format!("$ rrsreadline {}", args.join(" ")), command)
+        }
+        Action::Sh(line) => {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!(
+                    "rrsreadline() {{ \"$RRSREADLINE_SHOWCASE_BIN\" \"$@\"; }}\n{line}"
+                ))
+                .env("RRSREADLINE_SHOWCASE_BIN", binary);
+            (format!("$ {line}"), command)
+        }
+        Action::Keys(_) => {
+            return Capture::without_screen(Status::Failed(
+                "un paso de teclado en un escenario de CLI".to_owned(),
+            ));
+        }
     };
-    let mut command = Command::new(binary);
     command
-        .args(args)
         .current_dir(home)
         .env("HOME", home)
         .env("LANG", DEFAULT_LOCALE)
@@ -356,20 +436,37 @@ fn run_cli_step(scenario: &Scenario, step: &Step, binary: &Path, home: &Path) ->
     for (key, value) in &scenario.env {
         command.env(key, value);
     }
-    let Some(output) = run_with_timeout(&mut command, step.timeout) else {
-        return Capture::without_screen(Status::TimedOut(
-            "que el comando termine o se pueda ejecutar".to_owned(),
-        ));
+    let runs = step.timed_runs.max(1);
+    let mut times = Vec::new();
+    let mut output = None;
+    for _ in 0..runs {
+        let start = Instant::now();
+        let Some(finished) = run_with_timeout_to(&mut command, step.timeout, step.closed_stdout)
+        else {
+            return Capture::without_screen(Status::TimedOut(
+                "que el comando termine o se pueda ejecutar".to_owned(),
+            ));
+        };
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        output = Some(finished);
+    }
+    let Some(output) = output else {
+        return Capture::without_screen(Status::Failed("sin ejecutar".to_owned()));
     };
 
     // Paths inside the temporary HOME are shown relative to `~`.
     let home_text = home.to_string_lossy().into_owned();
-    let clean = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&home_text, "~");
-    let mut lines: Vec<(String, Color, bool)> = vec![(
-        format!("$ rrsreadline {}", args.join(" ")),
-        Color::Idx(4),
-        true,
-    )];
+    let clean =
+        |bytes: &[u8]| visible_separators(&String::from_utf8_lossy(bytes).replace(&home_text, "~"));
+    let mut lines: Vec<(String, Color, bool)> = vec![(shown, Color::Idx(4), true)];
+    if step.closed_stdout {
+        lines.push((
+            "(la salida estándar es un pipe que nadie lee: como `| head -1` cuando `head` ya terminó)"
+                .to_owned(),
+            Color::Idx(8),
+            false,
+        ));
+    }
     lines.extend(
         clean(&output.stdout)
             .lines()
@@ -383,7 +480,21 @@ fn run_cli_step(scenario: &Scenario, step: &Step, binary: &Path, home: &Path) ->
     let code = output
         .code
         .map_or_else(|| "señal".to_owned(), |code| code.to_string());
-    lines.push((format!("(código de salida: {code})"), Color::Idx(8), false));
+    lines.push((format!("{EXIT_PREFIX}{code})"), Color::Idx(8), false));
+    if step.timed_runs > 0 {
+        let all = times
+            .iter()
+            .map(|ms| format!("{ms:.1}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        times.sort_by(f64::total_cmp);
+        let median = times[times.len() / 2];
+        lines.push((
+            format!("{TIMING_PREFIX}{median:.1} ms en {runs} ejecuciones: {all} ms)"),
+            Color::Idx(3),
+            true,
+        ));
+    }
 
     let screen = Screen {
         rows: lines.iter().map(|(text, _, _)| text.clone()).collect(),
@@ -403,7 +514,7 @@ fn run_cli_step(scenario: &Scenario, step: &Step, binary: &Path, home: &Path) ->
         cursor: None,
         prompt: Shell::Cli.prompt(),
     };
-    let expect_met = step.expect.as_ref().map(|check| (check.predicate)(&screen));
+    let expect_met = screen_check(step, &screen);
     Capture {
         screen: Some(screen),
         status: Status::Ok,
@@ -423,12 +534,28 @@ pub struct Finished {
 /// `None` when it did not finish in time. The pipes are read on threads, so
 /// a background process that keeps them open cannot block the caller.
 pub fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<Finished> {
+    run_with_timeout_to(command, timeout, false)
+}
+
+/// [`run_with_timeout`]; with `closed_stdout`, standard output is a pipe
+/// whose reading end is already closed, so writing to it fails with `EPIPE`.
+fn run_with_timeout_to(
+    command: &mut Command,
+    timeout: Duration,
+    closed_stdout: bool,
+) -> Option<Finished> {
     use std::io::Read;
     use std::sync::mpsc;
 
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(if closed_stdout {
+            let (reader, writer) = std::io::pipe().ok()?;
+            drop(reader);
+            Stdio::from(writer)
+        } else {
+            Stdio::piped()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
@@ -462,7 +589,8 @@ pub fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<Fini
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                // Short polls: timed steps measure the command with this.
+                std::thread::sleep(Duration::from_millis(1));
             }
             _ => {
                 let _ = child.kill();

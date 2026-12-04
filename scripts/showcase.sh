@@ -37,7 +37,9 @@ binaries in real shells and writes a side-by-side report:
   --open     Open index.html (macOS `open`, Linux `xdg-open`).
 
 Bash scenarios need Bash 4.4+; on macOS the Homebrew Bash is used
-automatically (or set RRSREADLINE_SHOWCASE_BASH).
+automatically (or set RRSREADLINE_SHOWCASE_BASH). Fish scenarios need
+fish 4.0+ (or set RRSREADLINE_SHOWCASE_FISH); without it they are marked
+as skipped.
 EOF
 }
 
