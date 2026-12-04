@@ -48,8 +48,14 @@ el resto del archivo.
   Zsh guarda con una barra invertida al final de cada línea salvo la última,
   en una sola entrada con `\n`. Acepta líneas `: <inicio>:<duración>;comando`
   (`EXTENDED_HISTORY`) y líneas simples.
-- **Bash**: una entrada por línea; omite las marcas de tiempo de
-  `HISTTIMEFORMAT` (`#` seguido solo de dígitos).
+- **Bash**: si la primera línea es una marca de tiempo de `HISTTIMEFORMAT`
+  (`#` seguido solo de dígitos), cada entrada son todas las líneas hasta la
+  siguiente marca, unidas con `\n` y sin líneas vacías al principio ni al
+  final; así se conservan los comandos multilínea que Bash guarda con
+  `shopt -s cmdhist lithist` (y los here-documents). Como el propio Bash, que
+  también lo decide por la primera línea, cualquier otro archivo se lee con
+  una entrada por línea y se omiten las marcas de tiempo: sin ellas no se
+  distinguen las líneas de un comando multilínea de comandos separados.
 - **Fish**: registros con formato parecido a YAML: `- cmd: <comando>` seguido
   de campos sangrados (`  when: <marca>`, `  paths:` y su lista). Solo las
   líneas `- cmd:` inician un registro (el espacio tras los dos puntos es

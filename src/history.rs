@@ -12,6 +12,15 @@
 //! `Meta` byte (`0x83`, as in `テ`, `e3 83 86`); unmetafying those lines
 //! would corrupt them. Valid metafied lines are never affected.
 //!
+//! Bash writes one command per line, but with `HISTTIMEFORMAT` set every
+//! entry is preceded by a `#<seconds>` timestamp line, and with `cmdhist` and
+//! `lithist` (and for here-documents even without `lithist`) a multi-line
+//! command is written as several lines up to the next timestamp. Like Bash's
+//! own reader (`read_history_range`), a file whose first line is a timestamp
+//! is read as timestamped entries, each made of every line up to the next
+//! timestamp line; any other file is read one line per entry, skipping
+//! timestamp lines (see [`bash_uses_timestamps`]).
+//!
 //! Two readers share the same format rules:
 //!
 //! - [`History::parse`] / [`load_file`] decode a whole file oldest first. They
@@ -34,6 +43,9 @@ const ZSH_META: u8 = 0x83;
 const INITIAL_CHUNK: usize = 64 * 1024;
 /// Upper bound for the (doubling) chunk size.
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
+/// Bytes read at a time from the start of a Bash history file to tell whether
+/// its first line is a timestamp (`#` and ten digits today).
+const TIMESTAMP_PROBE: usize = 64;
 
 /// On-disk layout of a shell history file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +55,9 @@ pub enum HistoryFormat {
     /// trailing backslash on every line but the last.
     Zsh,
     /// Bash `$HISTFILE`: one command per line, optionally preceded by
-    /// `HISTTIMEFORMAT` timestamp comments (`#1710000000`).
+    /// `HISTTIMEFORMAT` timestamp comments (`#1710000000`). When the file
+    /// starts with a timestamp, an entry spans every line up to the next
+    /// timestamp, so multi-line commands (`lithist`) are kept whole.
     Bash,
     /// Fish `fish_history`: YAML-like records `- cmd: <command>` followed by
     /// indented `when:`/`paths:` fields. In the command, `\n` encodes a
@@ -130,7 +144,9 @@ fn scan_newest_first<R: Read + Seek>(
     chunk: usize,
     mut visit: impl FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let mut scanner = ReverseScanner::new(format);
+    let bash_timestamps =
+        format == HistoryFormat::Bash && bash_file_starts_with_timestamp(reader, len, chunk)?;
+    let mut scanner = ReverseScanner::new(format, bash_timestamps);
     // `buffer` holds the file bytes starting at offset `base`; only the first
     // `scanner.remaining` of them have not been consumed yet.
     let mut buffer = Vec::new();
@@ -168,6 +184,52 @@ fn scan_newest_first<R: Read + Seek>(
     }
 }
 
+/// Whether the first `len` bytes of `reader` start with a Bash timestamp line
+/// (see [`bash_uses_timestamps`]), reading at most `chunk` (and
+/// [`TIMESTAMP_PROBE`]) bytes at a time from the start of the file only until
+/// the first line is known to be a timestamp or not. A timestamp line is
+/// short, and any other first line is rejected by its first non-digit byte,
+/// so this is one small read.
+fn bash_file_starts_with_timestamp<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    chunk: usize,
+) -> io::Result<bool> {
+    let chunk = chunk.clamp(1, TIMESTAMP_PROBE);
+    let mut prefix = Vec::new();
+    reader.seek(SeekFrom::Start(0))?;
+    loop {
+        let read = prefix.len() as u64;
+        if let Some(answer) = timestamp_prefix(&prefix, read == len) {
+            return Ok(answer);
+        }
+        let size = usize::try_from(len - read).map_or(chunk, |left| left.min(chunk));
+        let old = prefix.len();
+        prefix.resize(old + size, 0);
+        reader.read_exact(&mut prefix[old..])?;
+    }
+}
+
+/// Whether the first line of a file whose first bytes are `prefix` is a Bash
+/// timestamp (see [`is_bash_timestamp`]); `complete` says whether `prefix`
+/// is the whole file. Returns `None` when more bytes are needed to decide.
+fn timestamp_prefix(prefix: &[u8], complete: bool) -> Option<bool> {
+    let Some((&first, rest)) = prefix.split_first() else {
+        return complete.then_some(false);
+    };
+    if first != b'#' {
+        return Some(false);
+    }
+    for (index, &byte) in rest.iter().enumerate() {
+        match byte {
+            b'\n' => return Some(index > 0),
+            b'0'..=b'9' => {}
+            _ => return Some(false),
+        }
+    }
+    complete.then_some(!rest.is_empty())
+}
+
 /// Result of one [`ReverseScanner::next`] call.
 enum Scan<'a> {
     /// The next entry (newest first), still to be validated as UTF-8.
@@ -183,6 +245,9 @@ enum Scan<'a> {
 /// the previously returned entry started.
 struct ReverseScanner {
     format: HistoryFormat,
+    /// Whether a Bash file is read as timestamped (possibly multi-line)
+    /// entries; see [`bash_uses_timestamps`].
+    bash_timestamps: bool,
     /// Length of the unconsumed prefix of the window.
     remaining: usize,
     /// Whether the final newline of the file has been handled.
@@ -196,9 +261,10 @@ struct ReverseScanner {
 }
 
 impl ReverseScanner {
-    fn new(format: HistoryFormat) -> Self {
+    fn new(format: HistoryFormat, bash_timestamps: bool) -> Self {
         Self {
             format,
+            bash_timestamps,
             remaining: 0,
             started: false,
             has_line: false,
@@ -236,6 +302,12 @@ impl ReverseScanner {
                 HistoryFormat::Zsh => {
                     return self.zsh_entry(window, at_start, start, separator, has_meta);
                 }
+                HistoryFormat::Bash if self.bash_timestamps => {
+                    match self.bash_timestamped_entry(window, at_start, start, separator) {
+                        Scan::Entry([]) => {}
+                        scan => return scan,
+                    }
+                }
                 HistoryFormat::Bash => {
                     self.consume(separator);
                     let line = &window[start..];
@@ -262,6 +334,38 @@ impl ReverseScanner {
     fn consume(&mut self, separator: Option<usize>) {
         self.remaining = separator.unwrap_or(0);
         self.has_line = separator.is_some();
+    }
+
+    /// Returns the timestamped Bash entry whose last line starts at `start`:
+    /// the lines after the closest timestamp line before it, which is
+    /// consumed as well. The lines are contiguous in the file, so the entry
+    /// is borrowed from the window; it is empty when the lines are (see
+    /// [`trim_bash_entry`]). Such a file starts with a timestamp, so the
+    /// start of the file is only reached defensively.
+    fn bash_timestamped_entry<'a>(
+        &mut self,
+        window: &'a [u8],
+        at_start: bool,
+        start: usize,
+        separator: Option<usize>,
+    ) -> Scan<'a> {
+        let (mut start, mut separator, mut end) = (start, separator, window.len());
+        loop {
+            if is_bash_timestamp(&window[start..end]) {
+                self.consume(separator);
+                // The entry starts after the newline that ends the timestamp
+                // line, if any (a timestamp may be the last line).
+                return Scan::Entry(trim_bash_entry(&window[(end + 1).min(window.len())..]));
+            }
+            let Some(newline) = separator else {
+                self.consume(None);
+                return Scan::Entry(trim_bash_entry(window));
+            };
+            let Some(line) = last_line(&window[..newline], at_start) else {
+                return Scan::NeedMore;
+            };
+            (start, separator, end) = (line.start, line.separator, newline);
+        }
     }
 
     /// Returns the Zsh entry whose last line starts at `start`, joining the
@@ -540,15 +644,70 @@ fn strip_zsh_extended_prefix(entry: &[u8]) -> &[u8] {
     rest[duration..].strip_prefix(b";").unwrap_or(entry)
 }
 
-/// Splits Bash history into raw entries, skipping `HISTTIMEFORMAT` timestamp
-/// lines (`#` followed only by digits).
+/// Splits Bash history into raw entries.
+///
+/// When the file uses timestamps (see [`bash_uses_timestamps`]), an entry is
+/// every line between two timestamp lines (or the end of the file), joined
+/// with `\n` and without leading or trailing empty lines (see
+/// [`trim_bash_entry`]). Otherwise every line is an entry and timestamp lines
+/// are skipped: without timestamps, the lines of a multi-line command cannot
+/// be told apart from separate commands.
 fn bash_entries(bytes: &[u8]) -> Vec<Vec<u8>> {
-    lines(bytes)
-        .filter(|line| !is_bash_timestamp(line))
-        .map(<[u8]>::to_vec)
+    if !bash_uses_timestamps(bytes) {
+        return lines(bytes)
+            .filter(|line| !is_bash_timestamp(line))
+            .map(<[u8]>::to_vec)
+            .collect();
+    }
+    let mut entries = Vec::new();
+    let mut current: Vec<&[u8]> = Vec::new();
+    for line in lines(bytes) {
+        if is_bash_timestamp(line) {
+            entries.push(current.join(&b'\n'));
+            current.clear();
+        } else {
+            current.push(line);
+        }
+    }
+    entries.push(current.join(&b'\n'));
+    entries
+        .iter()
+        .map(|entry| trim_bash_entry(entry).to_vec())
         .collect()
 }
 
+/// Whether a Bash history file is read as timestamped entries: like Bash's
+/// `read_history_range`, which decides it from the first line only
+/// (`HIST_TIMESTAMP_START (buffer)`), its first line must be a timestamp.
+///
+/// Deciding from the first line keeps a file that gained timestamps later
+/// (older plain lines, then `HISTTIMEFORMAT` was set) one line per entry,
+/// as Bash itself reloads it, and lets the reverse reader decide with one
+/// small read at the start of the file instead of reading all of it.
+fn bash_uses_timestamps(bytes: &[u8]) -> bool {
+    lines(bytes).next().is_some_and(is_bash_timestamp)
+}
+
+/// Strips the empty lines at both ends of a timestamped Bash entry. Bash
+/// skips empty lines after a timestamp, and stores a here-document with an
+/// empty line after its delimiter line, which is not part of the command a
+/// user would accept again.
+fn trim_bash_entry(entry: &[u8]) -> &[u8] {
+    let start = entry.iter().position(|&byte| byte != b'\n');
+    let end = entry.iter().rposition(|&byte| byte != b'\n');
+    match (start, end) {
+        (Some(start), Some(end)) => &entry[start..=end],
+        _ => &[],
+    }
+}
+
+/// Whether a Bash history line is a `HISTTIMEFORMAT` timestamp: `#` followed
+/// only by (at least one) digit, which is what Bash writes (`#%lu`). Bash's
+/// own check (`HIST_TIMESTAMP_START`) only looks at the character after the
+/// `#`; requiring digits up to the end of the line also keeps lines such as
+/// `#1st step` inside a multi-line command. A line of a multi-line command
+/// that is exactly `#<digits>` is indistinguishable from a timestamp (for
+/// Bash too) and splits the command there.
 fn is_bash_timestamp(line: &[u8]) -> bool {
     line.strip_prefix(b"#")
         .is_some_and(|rest| !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
@@ -734,11 +893,88 @@ mod tests {
     }
 
     #[test]
-    fn skips_bash_timestamp_lines() {
+    fn skips_bash_timestamp_lines_when_the_first_line_is_not_one() {
+        // Like Bash, a file that does not start with a timestamp is read one
+        // line per entry, even if timestamps were added later.
         assert_eq!(
-            bash(b"#1710000000\ngit status\n#1710000001\n# a comment\n#\ncargo test\n"),
-            vec!["git status", "# a comment", "#", "cargo test"]
+            bash(b"ls\n#1710000000\ngit status\n#1710000001\n# a comment\n#\ncargo test\n"),
+            vec!["ls", "git status", "# a comment", "#", "cargo test"]
         );
+    }
+
+    /// Written by Bash 5.3 with `shopt -s cmdhist lithist` and
+    /// `HISTTIMEFORMAT='%F '` (`history -w`).
+    const BASH_LITHIST: &[u8] = b"#1796423396\necho one\n#1796423396\nfor i in 1 2; do\n  echo $i\ndone\n#1796423396\ncat <<X\na\n\nb\nX\n\n#1796423396\nhistory -w\n";
+
+    #[test]
+    fn joins_timestamped_bash_multiline_commands() {
+        assert_eq!(
+            bash(BASH_LITHIST),
+            vec![
+                "echo one",
+                "for i in 1 2; do\n  echo $i\ndone",
+                // The trailing empty line Bash stores after a here-document
+                // is dropped; empty lines inside the command are kept.
+                "cat <<X\na\n\nb\nX",
+                "history -w",
+            ]
+        );
+        // Without `lithist`, Bash joins the lines with `;` and the entry is
+        // a single line.
+        assert_eq!(
+            bash(b"#1\nfor i in 1 2; do   echo $i; done\n#2\nls\n"),
+            vec!["for i in 1 2; do   echo $i; done", "ls"]
+        );
+        // Without timestamps the lines cannot be grouped.
+        assert_eq!(
+            bash(b"for i in 1 2; do\n  echo $i\ndone\n"),
+            vec!["for i in 1 2; do", "  echo $i", "done"]
+        );
+    }
+
+    #[test]
+    fn timestamped_bash_entries_follow_the_digits_only_heuristic() {
+        // Only `#` followed by digits up to the end of the line separates
+        // entries; other `#` lines (comments) belong to the command.
+        assert_eq!(
+            bash(
+                b"#1\nif true; then\n#1st step\n# note\n#\n  :\nfi\n#2\n\n\nls\n#3\n#4\n\n#5\npwd"
+            ),
+            vec!["if true; then\n#1st step\n# note\n#\n  :\nfi", "ls", "pwd"]
+        );
+        // A command line that is exactly `#<digits>` cannot be told apart
+        // from a timestamp and splits the command, as it does for Bash.
+        assert_eq!(bash(b"#1\necho a\n#42\necho b\n"), vec!["echo a", "echo b"]);
+        // The first line decides: `#` alone or `#12x` is not a timestamp.
+        assert_eq!(bash(b"#\na\n#1\nb\nc\n"), vec!["#", "a", "b", "c"]);
+        assert_eq!(bash(b"#12x\na\n#1\nb\nc\n"), vec!["#12x", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn timestamped_bash_entries_are_validated_as_a_whole() {
+        let history = History::parse(b"#1\nok\n#2\nbad\n\xff\n#3\nfine\n", HistoryFormat::Bash);
+        assert_eq!(history.entries(), ["ok", "fine"]);
+        assert_eq!(history.invalid_entries(), 1);
+    }
+
+    #[test]
+    fn timestamp_prefix_matches_the_first_line_check() {
+        let mut random = XorShift(0x0bad_cafe_dead_beef);
+        let alphabet = b"#17\na ";
+        for _ in 0..20_000 {
+            let bytes = (0..random.below(8))
+                .map(|_| alphabet[random.below(alphabet.len())])
+                .collect::<Vec<_>>();
+            let expected = bash_uses_timestamps(&bytes);
+            assert_eq!(timestamp_prefix(&bytes, true), Some(expected), "{bytes:?}");
+            for cut in 0..bytes.len() {
+                let answer = timestamp_prefix(&bytes[..cut], false);
+                assert!(
+                    answer.is_none_or(|answer| answer == expected),
+                    "{bytes:?} {cut}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -773,7 +1009,7 @@ mod tests {
 
     #[test]
     fn reverse_scan_matches_forward_parse_on_examples() {
-        let examples: [&[u8]; 16] = [
+        let examples: [&[u8]; 25] = [
             b"",
             b"\n",
             b"\n\n",
@@ -792,6 +1028,16 @@ mod tests {
             "a テ\\\nb\nc\n".as_bytes(),
             "x\nÃ|\ny\nÃ\\\nz\n".as_bytes(),
             b"\xe3\x83\x86\\\n\xe3\x83\xa3\x86\n\xe3\x83\x86",
+            // Timestamped Bash files with multi-line entries.
+            BASH_LITHIST,
+            b"#1",
+            b"#1\n",
+            b"#1\n\n",
+            b"#1\n#2\n",
+            b"#1\na\n\n\nb\n\n#2\n\n#3\nc",
+            b"#1\nok\n#2\nbad\n\xff\n#3\nfine\n",
+            b"#1\nif true; then\n#1st\n#\nfi\n#2\nls",
+            b"ls\n#1\na\nb\n",
         ];
         for bytes in examples {
             for format in [HistoryFormat::Zsh, HistoryFormat::Bash, HistoryFormat::Fish] {
@@ -859,6 +1105,40 @@ mod tests {
     }
 
     #[test]
+    fn reverse_scan_matches_forward_parse_on_random_bash_histories() {
+        // Bash-specific pieces: timestamps (complete lines or split across
+        // pieces), comment lines, empty lines and invalid UTF-8; half of the
+        // files start with a timestamp so they are read as grouped entries.
+        let pieces: [&[u8]; 14] = [
+            b"\n",
+            b"\n",
+            b"\n#1710000000\n",
+            b"#1\n",
+            b"#",
+            b"1",
+            b"7",
+            b"x",
+            b"echo a",
+            b"  done",
+            b" ",
+            b"\xff",
+            "é".as_bytes(),
+            b"\r",
+        ];
+        let mut random = XorShift(0x5851_f42d_4c95_7f2d);
+        for _ in 0..5000 {
+            let mut bytes = Vec::new();
+            if random.below(2) == 0 {
+                bytes.extend_from_slice(b"#1710000000\n");
+            }
+            for _ in 0..random.below(24) {
+                bytes.extend_from_slice(pieces[random.below(pieces.len())]);
+            }
+            assert_reverse_matches_forward(&bytes, HistoryFormat::Bash);
+        }
+    }
+
+    #[test]
     fn line_end_checks_match_full_decoding() {
         let mut random = XorShift(0x9e37_79b9_7f4a_7c15);
         let alphabet = [ZSH_META, b'\\', b'|', b'a', 0xa3, 0xc3, 0xe3, 0x86];
@@ -919,5 +1199,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seen, ["three", "two"]);
+
+        let mut seen = Vec::new();
+        scan_newest_first(
+            &mut io::Cursor::new(BASH_LITHIST),
+            BASH_LITHIST.len() as u64,
+            HistoryFormat::Bash,
+            4,
+            |entry| {
+                seen.push(entry.to_owned());
+                ControlFlow::Break(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, ["history -w"]);
+    }
+
+    #[test]
+    fn reverse_scan_reads_only_the_newest_part_and_the_first_line() {
+        // A reader that records which byte ranges were read.
+        struct Recorder<'a> {
+            inner: io::Cursor<&'a [u8]>,
+            reads: Vec<(u64, usize)>,
+        }
+        impl Read for Recorder<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let position = self.inner.position();
+                let read = self.inner.read(buf)?;
+                self.reads.push((position, read));
+                Ok(read)
+            }
+        }
+        impl Seek for Recorder<'_> {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+        let mut file = Vec::new();
+        for index in 0..1000 {
+            file.extend_from_slice(
+                format!("#{index}\nfor x in {index}; do\n  :\ndone\n").as_bytes(),
+            );
+        }
+        let mut reader = Recorder {
+            inner: io::Cursor::new(&file),
+            reads: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        scan_newest_first(
+            &mut reader,
+            file.len() as u64,
+            HistoryFormat::Bash,
+            64,
+            |entry| {
+                seen.push(entry.to_owned());
+                ControlFlow::Break(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, ["for x in 999; do\n  :\ndone"]);
+        let total: usize = reader.reads.iter().map(|&(_, read)| read).sum();
+        assert!(total <= 64 * 3, "{:?}", reader.reads);
+        assert_eq!(reader.reads[0], (0, 64));
     }
 }

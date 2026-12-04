@@ -124,6 +124,73 @@ fn bash_history_skips_timestamp_lines() {
     assert_eq!(stdout(&output), "make test\nmake build\n");
 }
 
+/// As Bash writes it with `shopt -s cmdhist lithist` and `HISTTIMEFORMAT`:
+/// every line up to the next timestamp belongs to the same command.
+const BASH_LITHIST_HISTORY: &str = "#1710000000\nfor i in 1 2; do\n  echo $i\ndone\n#1710000001\nfor x in a; do :; done\n#1710000002\ncat <<X\na\n\nX\n\n#1710000003\nls\n";
+
+#[test]
+fn bash_timestamped_multiline_entries() {
+    let home = FakeHome::new();
+    home.write(".bash_history", BASH_LITHIST_HISTORY);
+    let output = home.run(&["suggest", "--shell", "bash", "--null", "--", "for"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        null_records(&output),
+        vec![
+            "for x in a; do :; done",
+            "for i in 1 2; do\n  echo $i\ndone"
+        ]
+    );
+    let output = home.run(&["suggest", "--shell", "bash", "--null", "--", "cat"]);
+    assert_eq!(null_records(&output), vec!["cat <<X\na\n\nX"]);
+    // The line protocol skips multi-line entries.
+    let output = home.run(&["suggest", "--shell", "bash", "--", "for"]);
+    assert_eq!(stdout(&output), "for x in a; do :; done\n");
+    let output = home.run(&["suggest", "--shell", "bash", "--", "echo"]);
+    assert_eq!(stdout(&output), "");
+    let output = home.run(&[
+        "suggest",
+        "--shell",
+        "bash",
+        "--null",
+        "--display-width",
+        "80",
+        "--",
+        "for",
+    ]);
+    assert_eq!(
+        null_records(&output),
+        vec![
+            "for x in a; do :; done\x1ffor x in a; do :; done",
+            "for i in 1 2; do\n  echo $i\ndone\x1ffor i in 1 2; do ↵   echo $i ↵ done",
+        ]
+    );
+    let output = home.run(&["doctor", "--shell", "bash"]);
+    let text = stdout(&output);
+    assert!(text.contains("4 entries"), "{text}");
+    assert!(text.contains("2 multi-line entries"), "{text}");
+}
+
+#[test]
+fn bash_history_without_timestamps_is_one_line_per_entry() {
+    // Without timestamps, the lines of a multi-line command cannot be told
+    // apart from separate commands; a file that does not start with a
+    // timestamp is read like that even if it has timestamps later, as Bash
+    // itself reads it.
+    let home = FakeHome::new();
+    home.write(
+        ".bash_history",
+        "for i in 1 2; do\n  echo $i\ndone\n#1710000000\nfor x in a; do\n:\ndone\n",
+    );
+    let output = home.run(&["suggest", "--shell", "bash", "--null", "--", "for"]);
+    assert_eq!(
+        null_records(&output),
+        vec!["for x in a; do", "for i in 1 2; do"]
+    );
+    let output = home.run(&["suggest", "--shell", "bash", "--", "do"]);
+    assert_eq!(stdout(&output), "done\n");
+}
+
 #[test]
 fn history_file_precedence() {
     let home = FakeHome::new();
@@ -552,6 +619,33 @@ fn long_histories_are_read_backwards_in_chunks() {
     let output = home.run(&["suggest", "--", "cmd"]);
     // 39998 is multi-line, so the line protocol skips it.
     assert_eq!(stdout(&output), "cmd 39999\ncmd 39997\ncmd 39996\n");
+}
+
+#[test]
+fn long_timestamped_bash_histories_are_read_backwards_in_chunks() {
+    let home = FakeHome::new();
+    let mut file = String::new();
+    let mut expected = Vec::new();
+    for index in 0..40_000 {
+        let command = match index % 5 {
+            0 => format!("cmd {index} first\n\n  second {index}"),
+            2 => format!("cmd {index} # é"),
+            _ => format!("cmd {index}"),
+        };
+        file.push_str(&format!("#{}\n{command}\n", 1_710_000_000 + index));
+        expected.push(command);
+    }
+    expected.reverse();
+    home.write(".bash_history", &file);
+    home.config("max_suggestions = 100000\n");
+    let output = home.run(&["suggest", "--shell", "bash", "--null", "--", "cmd"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(null_records(&output), expected);
+
+    home.config("max_suggestions = 3\n");
+    let output = home.run(&["suggest", "--shell", "bash", "--", "cmd"]);
+    // Stops after the newest entries, which are single-line.
+    assert_eq!(stdout(&output), "cmd 39999\ncmd 39998\ncmd 39997 # é\n");
 }
 
 #[test]
