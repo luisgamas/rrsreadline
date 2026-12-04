@@ -254,6 +254,14 @@ configure_shell() {
         return
     fi
 
+    # Older releases lack some integrations (v0.1.6 has no `init fish`).
+    # Never write a startup block that would fail every time the shell starts.
+    if ! "$binary_path" init "$selected_shell" >/dev/null 2>&1; then
+        printf 'rrsreadline: this rrsreadline version does not support %s integration.\n' "$selected_shell" >&2
+        printf '%s\n' 'The binary was installed, but the shell configuration was not changed.' >&2
+        return
+    fi
+
     marker_pattern="# >>> rrsreadline initialize >>>"
     integration_pattern="init $selected_shell)"
     other_file=

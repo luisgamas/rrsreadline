@@ -124,6 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The installer checks that `rrsreadline init <shell>` works before writing a
+  startup file, so installing a release without an adapter (e.g. `--shell fish`
+  with v0.1.6) no longer leaves a block that fails on every shell start.
 - A history line with invalid UTF-8 no longer makes the whole history
   unusable; such entries are skipped.
 - Zsh history entries with non-ASCII characters (metafied bytes) are decoded

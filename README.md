@@ -102,15 +102,18 @@ Fish it writes the same block to `~/.config/fish/conf.d/rrsreadline.fish`
 `<startup-file>.rrsreadline.bak` backup before the first modification and
 never adds a second integration block (for Fish, also not when `config.fish`
 already loads rrsreadline). If the `bash` on `PATH` is older than Bash 4.4, or
-`fish` is older than 4.0, the binary is installed but the startup file is left
-unchanged.
+`fish` is older than 4.0, or the downloaded release does not support that
+shell (`rrsreadline init <shell>` fails, e.g. Fish with v0.1.6), the binary is
+installed but the startup file is left unchanged.
 
 Installer options:
 
 - `--shell zsh`, `--shell bash` or `--shell fish` when automatic
   detection (`--shell auto`, the default) is unavailable; `--shell none` or
   `--no-config` to install only the binary. `--shell fish` needs a release
-  with the Fish adapter, which v0.1.6 does not have (see [Fish](#fish)).
+  with the Fish adapter, which v0.1.6 does not have (see [Fish](#fish)); with
+  v0.1.6 the installer skips the Fish configuration instead of writing a
+  broken one.
 - `RRSREADLINE_VERSION=vX.Y.Z` installs a specific release (releases up to
   v0.1.6 only have glibc Linux archives, which the installer picks
   automatically).

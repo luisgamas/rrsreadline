@@ -249,7 +249,6 @@ puede interpretar).
 Los scripts que genera `init` no dependen de la configuración: el número de
 filas y el modo de búsqueda los decide `suggest` en cada consulta, así que un
 cambio en `config.toml` se aplica sin volver a evaluar la integración.
-(`init bash` todavía carga la configuración, aunque ya no la usa.)
 
 Todas las salidas (`init`, `suggest`, `doctor`, `--help`, `--version`) se
 escriben con una función que trata un `stdout` cerrado (`BrokenPipe`) como
@@ -620,11 +619,9 @@ que una futura integración propia siga siendo posible.
 ## Decisiones pendientes
 
 - **Publicar una versión.** v0.1.6 no tiene `init fish` ni el protocolo v2, y
-  el instalador descarga la última versión publicada: hasta la próxima, el
-  instalador con `--shell fish` configura un `init fish` que v0.1.6 no
-  reconoce.
-- **`init bash` y la configuración.** El script de Bash ya no depende de la
-  configuración, pero `init bash` todavía la carga; podría dejar de hacerlo.
+  el instalador descarga la última versión publicada. Hasta la próxima, el
+  instalador comprueba que `rrsreadline init <shell>` funcione antes de tocar
+  un archivo de inicio, así que con `--shell fish` solo instala el binario.
 - **Cambios de tamaño.** Ningún adaptador reacciona a `SIGWINCH`: la lista se
   adapta al nuevo ancho con la siguiente tecla. Hacerlo antes exigiría
   redibujar desde una señal sin romper el redibujado del propio shell.

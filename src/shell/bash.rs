@@ -29,7 +29,6 @@
 //! works whether it runs before or after the integration. The `vi-command`
 //! keymap is left alone: Escape hides the list before switching to it.
 
-use crate::config::Config;
 use std::env;
 
 const PRINTABLE_ASCII: std::ops::RangeInclusive<u8> = 0x20..=0x7e;
@@ -37,7 +36,7 @@ const PRINTABLE_ASCII: std::ops::RangeInclusive<u8> = 0x20..=0x7e;
 /// Generates the script. The configuration is not embedded: the number of
 /// rows follows what `suggest` returns, so configuration changes apply from
 /// the next lookup.
-pub fn generate(_config: &Config) -> String {
+pub fn generate() -> String {
     let executable = env::current_exe()
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned))
@@ -681,7 +680,7 @@ mod tests {
 
     #[test]
     fn generated_script_contains_bash_handlers() {
-        let script = generate(&Config::default());
+        let script = generate();
         assert!(script.contains(r#"bind -m "$keymap" -x '"\C-x\C-]u": __rrsreadline_up'"#));
         assert!(script.contains(r#"bind -m "$keymap" '"\e[A": "\C-x\C-]u\C-x\C-]U"'"#));
         assert!(script.contains(r#"bind -m "$keymap" '"\C-m": "\C-x\C-]e\C-x\C-]E"'"#));
@@ -691,7 +690,7 @@ mod tests {
 
     #[test]
     fn generated_script_binds_the_emacs_and_vi_insert_keymaps() {
-        let script = generate(&Config::default());
+        let script = generate();
         assert!(script.contains("    __rrsreadline_bind_keymap emacs\n"));
         assert!(script.contains("    __rrsreadline_bind_keymap vi-insert\n"));
         // vi-command keeps its native bindings.
@@ -701,7 +700,7 @@ mod tests {
 
     #[test]
     fn generated_script_uses_suggest_protocol_v2() {
-        let script = generate(&Config::default());
+        let script = generate();
         assert!(script.contains(
             r#"suggest --shell bash --history-file "${HISTFILE-}" --null --display-width "$_RRSREADLINE_WIDTH" -- "$_RRSREADLINE_QUERY""#
         ));
@@ -713,7 +712,7 @@ mod tests {
 
     #[test]
     fn generated_script_keeps_global_side_effects_minimal() {
-        let script = generate(&Config::default());
+        let script = generate();
         assert!(!script.contains("trap "), "must not install a DEBUG trap");
         // No Readline variable (bind-tty-special-chars, keyseq-timeout, ...)
         // or shell option (checkwinsize) is changed.
@@ -732,7 +731,7 @@ mod tests {
 
     #[test]
     fn generated_script_is_guarded_by_the_minimum_bash_version() {
-        let script = generate(&Config::default());
+        let script = generate();
         assert!(script.starts_with("if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then\n"));
         assert!(script.contains("Bash 4.4 or newer is required"));
         assert!(script.ends_with("fi\n"));
@@ -740,7 +739,7 @@ mod tests {
 
     #[test]
     fn generated_script_has_one_printable_binding_per_character() {
-        let script = generate(&Config::default());
+        let script = generate();
         assert_eq!(
             script
                 .lines()
@@ -752,14 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_script_does_not_depend_on_the_configuration() {
-        let config = Config {
-            max_suggestions: 4,
-            ..Config::default()
-        };
-
-        let script = generate(&config);
-        assert_eq!(script, generate(&Config::default()));
-        assert!(!script.contains("_RRSREADLINE_SLOTS"));
+    fn generated_script_does_not_embed_a_row_count() {
+        assert!(!generate().contains("_RRSREADLINE_SLOTS"));
     }
 }
