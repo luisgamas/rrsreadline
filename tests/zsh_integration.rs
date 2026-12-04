@@ -13,7 +13,7 @@ mod common;
 
 use common::{DEFAULT_TIMEOUT, ShellOptions, ShellSession, shell_single_quote};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// `compinit` can be slow on a clean CI runner.
@@ -350,14 +350,9 @@ fn zsh_ctrl_c_ctrl_g_and_empty_enter_leave_no_list() {
     );
 }
 
-#[test]
-fn zsh_does_not_rerun_the_binary_while_the_query_is_unchanged() {
-    let mut session = start_zsh(
-        "git status\ngit log\n",
-        "",
-        "_RRSREADLINE_BIN=~/rrs-wrapper\n",
-        DEFAULT_TIMEOUT,
-    );
+/// Writes `~/rrs-wrapper`, which logs its arguments and runs rrsreadline, and
+/// returns the path of the log. Use it with `_RRSREADLINE_BIN=~/rrs-wrapper`.
+fn install_logging_wrapper(session: &ShellSession) -> PathBuf {
     let log = session.home().join("rrs-suggest-calls.log");
     let wrapper = session.home().join("rrs-wrapper");
     std::fs::write(
@@ -370,13 +365,27 @@ fn zsh_does_not_rerun_the_binary_while_the_query_is_unchanged() {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let calls = |log: &Path| -> Vec<String> {
-        std::fs::read_to_string(log)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    };
+    log
+}
+
+/// The argument lists logged by [`install_logging_wrapper`].
+fn calls(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn zsh_does_not_rerun_the_binary_while_the_query_is_unchanged() {
+    let mut session = start_zsh(
+        "git status\ngit log\n",
+        "",
+        "_RRSREADLINE_BIN=~/rrs-wrapper\n",
+        DEFAULT_TIMEOUT,
+    );
+    let log = install_logging_wrapper(&session);
 
     session.send(b"git");
     session.wait_for_screen("the suggestion list", DEFAULT_TIMEOUT, |rows| {
@@ -673,4 +682,297 @@ fn zsh_suggestions_are_rendered_below_the_prompt_on_screen() {
         "expected the newest suggestion right below the prompt, screen:\n{}",
         session.screen_text()
     );
+}
+
+/// All screen rows concatenated, so text wrapped over several rows can be
+/// searched for.
+fn joined(rows: &[String]) -> String {
+    rows.concat()
+}
+
+/// Whether the prompt with `buffer` is followed by exactly `list` and then
+/// by the bottom of the screen.
+fn list_fills_the_screen(rows: &[String], buffer: &str, list: &[String]) -> bool {
+    prompt_row(rows, buffer).is_some_and(|prompt| {
+        prompt + 1 + list.len() == rows.len() && rows_below(rows, prompt) == list
+    })
+}
+
+#[test]
+fn zsh_long_suggestions_are_truncated_to_the_window_width() {
+    // Written as raw UTF-8, as other tools do: `テ` contains Zsh's Meta byte.
+    let ascii = format!("echo {}", "abcdefghij".repeat(12));
+    let cjk = format!("echo {}", "漢字テスト".repeat(6));
+    let mut session = start_zsh_with(
+        ShellOptions::zsh()
+            .history(".zsh_history", format!("{ascii}\n{cjk}\n"))
+            .window_size(24, 40),
+        "",
+        "",
+        DEFAULT_TIMEOUT,
+    );
+
+    // 40 columns: the marker takes 2 and the last one stays free, so each
+    // item is rendered in 37 columns: 36 of text and the ellipsis.
+    let ascii_row = format!("{}…", &ascii[..36]);
+    let cjk_row = format!("echo {}…", "漢字テスト".repeat(3));
+    assert_eq!(unicode_width::UnicodeWidthStr::width(cjk_row.as_str()), 36);
+
+    session.send(b"echo");
+    let rows = session.wait_for_screen("truncated suggestions", DEFAULT_TIMEOUT, |rows| {
+        prompt_with_list(rows, "echo", &[&cjk_row, &ascii_row])
+    });
+    let prompt = prompt_row(&rows, "echo").unwrap();
+    for row in &rows[prompt + 1..prompt + 3] {
+        let width = unicode_width::UnicodeWidthStr::width(row.as_str());
+        assert!(
+            width < 40,
+            "{row:?} is {width} columns wide, screen:\n{}",
+            rows.join("\n")
+        );
+    }
+
+    session.send(UP);
+    let highlighted = format!("❯ {ascii_row}");
+    session.wait_for_screen("the long item highlighted", DEFAULT_TIMEOUT, |rows| {
+        prompt_with_list(rows, "echo", &[&cjk_row, &highlighted])
+    });
+
+    // Accepting inserts the whole command, not its rendering.
+    session.send(b"\t");
+    session.wait_for_screen("the full command in the line", DEFAULT_TIMEOUT, |rows| {
+        let text = joined(rows);
+        text.contains(&format!("% {ascii}")) && !text.contains('…')
+    });
+    session.send(b"\r");
+    session.wait_for_screen("the command output", DEFAULT_TIMEOUT, |rows| {
+        joined(rows).contains(&format!("{ascii}{}", &ascii[5..])) && prompt_without_list(rows, "")
+    });
+}
+
+#[test]
+fn zsh_list_is_limited_to_the_rows_below_the_prompt() {
+    let history: String = (1..=12).map(|n| format!("echo RRS_ROW_{n:02}\n")).collect();
+    let mut session = start_zsh_with(
+        ShellOptions::zsh()
+            .history(".zsh_history", history)
+            .config("max_suggestions = 10\n")
+            .window_size(8, 120),
+        "",
+        "",
+        DEFAULT_TIMEOUT,
+    );
+    let items = |newest: u32, highlighted: Option<usize>| -> Vec<String> {
+        (newest - 6..=newest)
+            .rev()
+            .enumerate()
+            .map(|(index, n)| {
+                let marker = if highlighted == Some(index) {
+                    "❯ "
+                } else {
+                    ""
+                };
+                format!("{marker}echo RRS_ROW_{n:02}")
+            })
+            .collect()
+    };
+
+    // Ten suggestions, but only the seven rows below the prompt are used.
+    session.send(b"echo RRS_ROW");
+    let expected = items(12, None);
+    session.wait_for_screen("seven rows of suggestions", DEFAULT_TIMEOUT, |rows| {
+        list_fills_the_screen(rows, "echo RRS_ROW", &expected)
+    });
+
+    // Up wraps to the oldest item, scrolling the list to keep it visible.
+    session.send(UP);
+    let expected = items(9, Some(6));
+    session.wait_for_screen(
+        "the list scrolled to the oldest item",
+        DEFAULT_TIMEOUT,
+        |rows| list_fills_the_screen(rows, "echo RRS_ROW", &expected),
+    );
+    session.send(DOWN);
+    let expected = items(12, Some(0));
+    session.wait_for_screen(
+        "the list scrolled back to the top",
+        DEFAULT_TIMEOUT,
+        |rows| list_fills_the_screen(rows, "echo RRS_ROW", &expected),
+    );
+}
+
+#[test]
+fn zsh_suggests_and_runs_multiline_commands() {
+    let history = "echo RRS_BEFORE\nfor i in 1 2 3; do\\\n  echo RRS_LOOP_$i\\\ndone\n";
+    let mut session = start_zsh(history, "", "", DEFAULT_TIMEOUT);
+    let rendering = "for i in 1 2 3; do ↵   echo RRS_LOOP_$i ↵ done";
+
+    session.send(b"for i");
+    session.wait_for_screen(
+        "the multi-line command on one row",
+        DEFAULT_TIMEOUT,
+        |rows| prompt_with_list(rows, "for i", &[rendering]),
+    );
+    session.send(DOWN);
+    let highlighted = format!("❯ {rendering}");
+    session.wait_for_screen(
+        "the multi-line command highlighted",
+        DEFAULT_TIMEOUT,
+        |rows| prompt_with_list(rows, "for i", &[&highlighted]),
+    );
+
+    session.send(b"\r");
+    session.wait_for_screen(
+        "a multi-line buffer without a list",
+        DEFAULT_TIMEOUT,
+        |rows| {
+            prompt_row(rows, "for i in 1 2 3; do").is_some_and(|prompt| {
+                rows_below(rows, prompt) == ["echo RRS_LOOP_$i", "done"]
+                    && rows.iter().rposition(|row| !row.is_empty()) == Some(prompt + 2)
+            })
+        },
+    );
+    session.settle();
+    assert!(
+        !session.screen_text().contains('↵'),
+        "screen:\n{}",
+        session.screen_text()
+    );
+
+    session.send(b"\r");
+    let rows = session.wait_for_screen("the loop output", DEFAULT_TIMEOUT, |rows| {
+        rows.iter().any(|row| row == "RRS_LOOP_3") && prompt_without_list(rows, "")
+    });
+    let prompt = prompt_row(&rows, "for i in 1 2 3; do").unwrap();
+    assert_eq!(
+        rows[prompt + 1..prompt + 6],
+        [
+            "  echo RRS_LOOP_$i",
+            "done",
+            "RRS_LOOP_1",
+            "RRS_LOOP_2",
+            "RRS_LOOP_3"
+        ],
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        rows[prompt + 6].ends_with('%'),
+        "screen:\n{}",
+        rows.join("\n")
+    );
+    session.settle();
+    assert!(
+        !session.screen_text().contains('↵'),
+        "screen:\n{}",
+        session.screen_text()
+    );
+}
+
+#[test]
+fn zsh_fuzzy_matching_suggests_subsequences() {
+    let mut session = start_zsh_with(
+        ShellOptions::zsh()
+            .history(".zsh_history", "git status\ngit checkout main\nls -la\n")
+            .config("matching = \"fuzzy\"\n"),
+        "",
+        "",
+        DEFAULT_TIMEOUT,
+    );
+
+    session.send(b"gco");
+    session.wait_for_screen("a fuzzy suggestion", DEFAULT_TIMEOUT, |rows| {
+        prompt_with_list(rows, "gco", &["git checkout main"])
+    });
+    session.send(DOWN);
+    session.send(b"\t");
+    session.wait_for_screen("the fuzzy suggestion accepted", DEFAULT_TIMEOUT, |rows| {
+        prompt_without_list(rows, "git checkout main")
+    });
+}
+
+#[test]
+fn zsh_uses_ascii_renderings_outside_utf8_locales() {
+    let long = format!("echo {}", "x".repeat(60));
+    let mut session = start_zsh_with(
+        ShellOptions::zsh()
+            .history(".zsh_history", format!("echo a\\\necho b\n{long}\n"))
+            .env("LANG", "C")
+            .window_size(24, 40),
+        "",
+        "",
+        DEFAULT_TIMEOUT,
+    );
+
+    // 37 columns: 34 characters and `...`.
+    let truncated = format!("{}...", &long[..34]);
+    session.send(b"echo");
+    session.wait_for_screen("ASCII renderings", DEFAULT_TIMEOUT, |rows| {
+        prompt_with_list(rows, "echo", &[&truncated, "echo a \\n echo b"])
+    });
+    session.clear();
+    session.send(DOWN);
+    let highlighted = format!("> {truncated}");
+    session.wait_for_screen("an ASCII highlight marker", DEFAULT_TIMEOUT, |rows| {
+        prompt_with_list(rows, "echo", &[&highlighted, "echo a \\n echo b"])
+    });
+    assert!(!session.output().contains('…'));
+}
+
+#[test]
+fn zsh_requeries_when_the_terminal_width_changes() {
+    // The widget resizes the terminal while the line is being edited.
+    let mut session = start_zsh(
+        "git status\n",
+        "",
+        "_RRSREADLINE_BIN=~/rrs-wrapper\n\
+         _rrs_test_resize() { stty columns 50 </dev/tty; kill -WINCH $$; }\n\
+         zle -N _rrs_test_resize\n\
+         bindkey '^X^R' _rrs_test_resize\n",
+        DEFAULT_TIMEOUT,
+    );
+    let log = install_logging_wrapper(&session);
+    let call = |width: u16| {
+        format!("suggest --shell zsh --history-file  --null --display-width {width} -- git")
+    };
+
+    session.send(b"git");
+    session.wait_for_screen("the suggestion list", DEFAULT_TIMEOUT, |rows| {
+        prompt_with_list(rows, "git", &["git status"])
+    });
+    session.settle();
+    let typed = calls(&log);
+    assert_eq!(typed.last(), Some(&call(117)));
+    session.send_and_settle(F2);
+    session.send_and_settle(F2);
+    assert_eq!(calls(&log), typed, "the same width reuses the cached list");
+
+    // 50 columns leave 47 for the item.
+    session.send_and_settle(b"\x18\x12");
+    session.send_and_settle(DOWN);
+    assert_eq!(calls(&log)[typed.len()..], [call(47)]);
+}
+
+#[test]
+fn zsh_list_height_accounts_for_multiline_prompts() {
+    let history: String = (1..=12).map(|n| format!("echo RRS_ROW_{n:02}\n")).collect();
+    let mut session = start_zsh_with(
+        ShellOptions::zsh()
+            .history(".zsh_history", history)
+            .window_size(8, 120),
+        "",
+        "PS1=$'%F{blue}%B[rrs top line]%b%f\\n%m%# '\n",
+        DEFAULT_TIMEOUT,
+    );
+
+    // Two prompt rows leave six for the list.
+    session.send(b"echo RRS_ROW");
+    let expected: Vec<String> = (7..=12)
+        .rev()
+        .map(|n| format!("echo RRS_ROW_{n:02}"))
+        .collect();
+    session.wait_for_screen("six rows of suggestions", DEFAULT_TIMEOUT, |rows| {
+        list_fills_the_screen(rows, "echo RRS_ROW", &expected)
+            && rows[rows.len() - 8] == "[rrs top line]"
+    });
 }
