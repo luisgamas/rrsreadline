@@ -213,9 +213,21 @@ brew install bash
 
 Details and side effects:
 
-- When the prompt is near the bottom of the terminal, the terminal scrolls so
-  that the list is visible. The prompt width is computed once per prompt from
-  `${PS1@P}`, which runs command substitutions in `PS1` one extra time.
+- The list has one row per suggestion (up to `max_suggestions`, read at every
+  lookup, so configuration changes apply without evaluating the integration
+  again). It only uses the rows below the line and scrolls to keep the
+  highlighted item visible. When the prompt is near the bottom of the
+  terminal, the terminal scrolls so that the list is visible. The prompt width
+  is computed once per prompt from `${PS1@P}`, which runs command
+  substitutions in `PS1` one extra time.
+- Each row shows a one-line rendering of the command that never wraps: long
+  commands are cut to the terminal width with `…` (wide CJK characters count
+  as two columns), and multi-line commands are shown with ` ↵ ` between their
+  lines (`...` and ` \n ` when the locale is not UTF-8). Up/Down preview and
+  Enter/Tab accept the full command; a multi-line command is displayed by
+  Readline on several rows and Enter runs it as usual. The width follows
+  `COLUMNS`, so after the terminal is resized the list is fetched again for
+  the new width.
 - Keys that arrive together (fast typing, or a paste without bracketed paste)
   run `rrsreadline` once for the whole burst. A bracketed paste is inserted by
   Readline itself; the list reappears at the next key.
@@ -228,14 +240,20 @@ Details and side effects:
   `bind 'set keyseq-timeout 50'` to `~/.bashrc` for a faster Escape (Meta keys
   typed as Escape followed by a key then need to be typed quickly).
 - Printable keys, Backspace, Enter, Tab (while an item is highlighted),
-  Up/Down, Ctrl-P/Ctrl-N, Escape and Ctrl-G are rebound in the current keymap.
-  Because Backspace is no longer `backward-delete-char`, it ends a Ctrl-R
+  Up/Down, Escape and Ctrl-G are rebound in the `emacs` and `vi-insert`
+  keymaps, and Ctrl-P/Ctrl-N where they run `previous-history`/`next-history`
+  (in `vi-insert` they keep `menu-complete`). Because Backspace is no longer `backward-delete-char`, it ends a Ctrl-R
   incremental search instead of editing the search string. Ctrl-W, Ctrl-U,
   Ctrl-K, Alt-D, Alt-Backspace and Delete still run their Readline commands
   and refresh the list, but consecutive kills are no longer appended to a
   single kill-ring entry.
 - Non-ASCII input refreshes the list in UTF-8 locales when Readline's
   `convert-meta` is off.
+- vi mode (`set -o vi`, before or after the `eval` line) is supported: the
+  list works in insert mode, and Escape hides it and then switches to command
+  mode as usual. The `vi-command` keymap is not changed, so `k`/`j` and
+  Up/Down there run native history. Text typed in insert mode is inserted by
+  the adapter, so `.` does not repeat it.
 
 ## Configuration
 
@@ -252,9 +270,7 @@ case_sensitive = false
 
 An invalid value falls back to its default instead of discarding the file,
 and unknown keys are ignored; `rrsreadline doctor` reports both. Changes apply
-from the next suggestion lookup. In Bash, re-evaluate `rrsreadline init bash`
-(or open a new terminal) after changing `max_suggestions`, because the number
-of list rows is fixed when the script is generated.
+from the next suggestion lookup.
 
 The history file is chosen in this order:
 

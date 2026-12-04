@@ -220,10 +220,23 @@ brew install bash
 
 Detalles y efectos secundarios:
 
-- Si el prompt está cerca del final de la terminal, la terminal se desplaza
-  para que la lista sea visible. El ancho del prompt se calcula una vez por
-  prompt con `${PS1@P}`, lo que ejecuta una vez más las sustituciones de
-  comandos de `PS1`.
+- La lista tiene una fila por sugerencia (hasta `max_suggestions`, que se lee
+  en cada búsqueda, así que los cambios de configuración se aplican sin volver
+  a evaluar la integración). Solo usa las filas que quedan bajo la línea y se
+  desplaza para mantener visible el elemento resaltado. Si el prompt está
+  cerca del final de la terminal, la terminal se desplaza para que la lista
+  sea visible. El ancho del prompt se calcula una vez por prompt con
+  `${PS1@P}`, lo que ejecuta una vez más las sustituciones de comandos de
+  `PS1`.
+- Cada fila muestra una representación del comando en una sola línea que
+  nunca se parte: los comandos largos se recortan al ancho de la terminal con
+  `…` (los caracteres anchos CJK cuentan como dos columnas), y los comandos
+  multilínea se muestran con ` ↵ ` entre sus líneas (`...` y ` \n ` si el
+  locale no es UTF-8). Up/Down muestran como vista previa y Enter/Tab aceptan
+  el comando completo; Readline muestra un comando multilínea en varias filas
+  y Enter lo ejecuta como siempre. El ancho sigue a `COLUMNS`, así que tras
+  cambiar el tamaño de la terminal la lista se vuelve a pedir para el nuevo
+  ancho.
 - Las teclas que llegan juntas (escritura rápida o un pegado sin *bracketed
   paste*) ejecutan `rrsreadline` una sola vez. Un pegado con *bracketed paste*
   lo inserta el propio Readline; la lista reaparece con la siguiente tecla.
@@ -236,15 +249,22 @@ Detalles y efectos secundarios:
   teclas. Añade `bind 'set keyseq-timeout 50'` a `~/.bashrc` para un Escape más
   rápido (las teclas Meta escritas como Escape seguido de otra tecla tendrán
   que escribirse rápido).
-- Se reasignan en el keymap actual las teclas imprimibles, Backspace, Enter,
-  Tab (mientras hay un elemento resaltado), Up/Down, Ctrl-P/Ctrl-N, Escape y
-  Ctrl-G. Como Backspace ya no es `backward-delete-char`, termina una búsqueda
+- Se reasignan en los keymaps `emacs` y `vi-insert` las teclas imprimibles,
+  Backspace, Enter, Tab (mientras hay un elemento resaltado), Up/Down, Escape
+  y Ctrl-G, y Ctrl-P/Ctrl-N donde ejecutan `previous-history`/`next-history`
+  (en `vi-insert` conservan `menu-complete`). Como Backspace ya no es `backward-delete-char`, termina una búsqueda
   incremental con Ctrl-R en lugar de editar el texto buscado. Ctrl-W, Ctrl-U,
   Ctrl-K, Alt-D, Alt-Backspace y Delete siguen ejecutando sus comandos de
   Readline y actualizan la lista, pero los cortes consecutivos ya no se
   acumulan en una sola entrada del *kill ring*.
 - La entrada no ASCII actualiza la lista en locales UTF-8 cuando la variable
   `convert-meta` de Readline está desactivada.
+- El modo vi (`set -o vi`, antes o después de la línea `eval`) está
+  soportado: la lista funciona en modo de inserción, y Escape la oculta y
+  luego cambia al modo de comandos como siempre. El keymap `vi-command` no se
+  modifica, así que allí `k`/`j` y Up/Down usan el historial nativo. El texto
+  escrito en modo de inserción lo inserta el adaptador, así que `.` no lo
+  repite.
 
 ## Configuración
 
@@ -263,9 +283,7 @@ case_sensitive = false
 Un valor inválido vuelve a su valor predeterminado en lugar de descartar todo
 el archivo, y las claves desconocidas se ignoran; `rrsreadline doctor` informa
 de ambos casos. Los cambios se aplican en la siguiente búsqueda de
-sugerencias. En Bash, vuelve a evaluar `rrsreadline init bash` (o abre una
-nueva terminal) después de cambiar `max_suggestions`, porque el número de
-filas de la lista se fija al generar el script.
+sugerencias.
 
 El archivo de historial se elige en este orden:
 
