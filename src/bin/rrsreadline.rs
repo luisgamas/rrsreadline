@@ -1,4 +1,5 @@
 use rrsreadline::config::{self, ConfigStatus, Environment, HistorySource, LoadedConfig, Shell};
+use rrsreadline::display;
 use rrsreadline::history;
 use rrsreadline::matching::Matcher;
 use rrsreadline::shell::bash;
@@ -9,9 +10,12 @@ use std::process;
 const USAGE: &str = "\
 Usage:
   rrsreadline init <zsh|bash>
-  rrsreadline suggest [--shell zsh|bash] [--history-file PATH] [--] <query...>
-  rrsreadline doctor [--shell zsh|bash] [--history-file PATH]
+  rrsreadline suggest [--shell zsh|bash|fish] [--history-file PATH] [--null] [--display-width N] [--] <query...>
+  rrsreadline doctor [--shell zsh|bash|fish] [--history-file PATH]
   rrsreadline --version | --help";
+
+/// Separates the command from its display rendering with `--display-width`.
+const UNIT_SEPARATOR: char = '\x1f';
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -27,6 +31,10 @@ struct Options {
     shell: Option<Shell>,
     /// `--history-file`; an empty value is treated as "not provided".
     history_file: Option<String>,
+    /// `--null`: NUL-terminated records, multi-line entries included.
+    null: bool,
+    /// `--display-width N`: append a rendering limited to N columns.
+    display_width: Option<usize>,
 }
 
 fn main() {
@@ -53,7 +61,12 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "--version" | "-V" => Ok(Command::Version),
         "--help" | "-h" => Ok(Command::Help),
         "init" => match rest {
-            [shell] => parse_shell(shell).map(Command::Init),
+            [shell] => match parse_shell(shell)? {
+                Shell::Fish => {
+                    Err("`init` does not support fish yet (expected zsh or bash)".to_owned())
+                }
+                shell => Ok(Command::Init(shell)),
+            },
             _ => Err("`init` expects exactly one shell: zsh or bash".to_owned()),
         },
         "suggest" => {
@@ -64,6 +77,10 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             })
         }
         "doctor" => match parse_options(rest)? {
+            (options, _) if options.null => Err("`--null` is only valid for suggest".to_owned()),
+            (options, _) if options.display_width.is_some() => {
+                Err("`--display-width` is only valid for suggest".to_owned())
+            }
             (options, []) => Ok(Command::Doctor(options)),
             (_, [unexpected, ..]) => Err(format!("unexpected argument `{unexpected}`")),
         },
@@ -86,7 +103,15 @@ fn parse_options(args: &[String]) -> Result<(Options, &[String]), String> {
             index += 1;
             break;
         }
-        if flag != "--shell" && flag != "--history-file" {
+        if flag == "--null" {
+            if inline_value.is_some() {
+                return Err("`--null` does not take a value".to_owned());
+            }
+            options.null = true;
+            index += 1;
+            continue;
+        }
+        if !matches!(flag, "--shell" | "--history-file" | "--display-width") {
             break;
         }
         let value = match inline_value {
@@ -97,10 +122,12 @@ fn parse_options(args: &[String]) -> Result<(Options, &[String]), String> {
                     .ok_or_else(|| format!("`{flag}` requires a value"))?
             }
         };
-        if flag == "--shell" {
-            options.shell = Some(parse_shell(value)?);
-        } else {
-            options.history_file = Some(value.to_owned()).filter(|path| !path.is_empty());
+        match flag {
+            "--shell" => options.shell = Some(parse_shell(value)?),
+            "--history-file" => {
+                options.history_file = Some(value.to_owned()).filter(|path| !path.is_empty());
+            }
+            _ => options.display_width = Some(parse_display_width(value)?),
         }
         index += 1;
     }
@@ -108,7 +135,18 @@ fn parse_options(args: &[String]) -> Result<(Options, &[String]), String> {
 }
 
 fn parse_shell(value: &str) -> Result<Shell, String> {
-    Shell::parse(value).ok_or_else(|| format!("unsupported shell `{value}` (expected zsh or bash)"))
+    Shell::parse(value)
+        .ok_or_else(|| format!("unsupported shell `{value}` (expected zsh, bash or fish)"))
+}
+
+fn parse_display_width(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&width| width >= 1 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| {
+            format!("`--display-width` expects an integer of at least 1, found `{value}`")
+        })
 }
 
 fn run(command: Command) -> i32 {
@@ -130,6 +168,7 @@ fn run(command: Command) -> i32 {
             print!("{}", bash::generate(&loaded.config));
             0
         }
+        Command::Init(Shell::Fish) => unreachable!("rejected while parsing"),
         Command::Suggest { options, query } => match suggest(&options, &query) {
             Ok(()) => 0,
             Err(message) => {
@@ -141,10 +180,10 @@ fn run(command: Command) -> i32 {
     }
 }
 
-/// Prints matching history entries, one per line. Entries containing a
-/// newline (multi-line commands) cannot be represented in this line-based
-/// protocol and are never printed. A missing history file is not an error:
-/// this runs on every keystroke, so it prints nothing and succeeds.
+/// Prints matching history entries, newest first (best first in fuzzy
+/// mode). See `print_help` and docs/ARCHITECTURE.md for the record format. A
+/// missing history file is not an error: this runs on every keystroke, so it
+/// prints nothing and succeeds.
 fn suggest(options: &Options, query: &str) -> Result<(), String> {
     if query.is_empty() {
         return Ok(());
@@ -164,8 +203,22 @@ fn suggest(options: &Options, query: &str) -> Result<(), String> {
             location.configured
         ));
     };
-    let history = match history::load_file(path, shell.history_format()) {
-        Ok(history) => history,
+    let config = loaded.config;
+    let matcher = Matcher::new(
+        config.matching,
+        config.case_sensitive,
+        config.max_suggestions,
+    );
+    let mut collector = matcher.collector(query).with_filter(if options.null {
+        null_record_safe
+    } else {
+        line_record_safe
+    });
+    let scanned = history::scan_file_newest_first(path, shell.history_format(), |entry| {
+        collector.push(entry)
+    });
+    match scanned {
+        Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(format!(
@@ -173,24 +226,26 @@ fn suggest(options: &Options, query: &str) -> Result<(), String> {
                 path.display()
             ));
         }
-    };
-    let entries = history
-        .into_entries()
-        .into_iter()
-        .filter(|entry| !entry.contains('\n'))
-        .collect::<Vec<_>>();
-    let config = loaded.config;
-    let matcher = Matcher::new(
-        config.matching,
-        config.case_sensitive,
-        config.max_suggestions,
-    );
+    }
 
+    let utf8 =
+        options.display_width.is_some() && locale_status(|name| std::env::var(name).ok()).utf8;
+    let terminator = if options.null { b'\0' } else { b'\n' };
     let mut output = io::BufWriter::new(io::stdout().lock());
-    let written = matcher
-        .suggest(&entries, query)
+    let mut record = String::new();
+    let written = collector
+        .finish()
         .iter()
-        .try_for_each(|suggestion| writeln!(output, "{}", suggestion.text))
+        .try_for_each(|suggestion| {
+            record.clear();
+            record.push_str(&suggestion.text);
+            if let Some(width) = options.display_width {
+                record.push(UNIT_SEPARATOR);
+                record.push_str(&display::render(&suggestion.text, width, utf8));
+            }
+            output.write_all(record.as_bytes())?;
+            output.write_all(&[terminator])
+        })
         .and_then(|()| output.flush());
     match written {
         Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
@@ -198,6 +253,20 @@ fn suggest(options: &Options, query: &str) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// Entries printable in the line protocol: no newline (multi-line commands),
+/// no NUL and no unit separator.
+fn line_record_safe(entry: &str) -> bool {
+    !entry
+        .bytes()
+        .any(|byte| matches!(byte, b'\n' | b'\0' | 0x1f))
+}
+
+/// Entries printable with `--null`: multi-line commands are allowed, NUL and
+/// the unit separator are not.
+fn null_record_safe(entry: &str) -> bool {
+    !entry.bytes().any(|byte| matches!(byte, b'\0' | 0x1f))
 }
 
 /// Collects diagnostic output and counts errors.
@@ -271,7 +340,7 @@ fn doctor(options: &Options) -> i32 {
                     println!("  readable: yes, {} entries", history.entries().len());
                     if multiline > 0 {
                         println!(
-                            "  note: multi-line entries are never suggested (line-based protocol): {multiline}"
+                            "  note: {multiline} multi-line entries (only listed by `suggest --null`)"
                         );
                     }
                     if history.invalid_entries() > 0 {
@@ -288,7 +357,7 @@ fn doctor(options: &Options) -> i32 {
             }
         }
     }
-    if location.source == HistorySource::Default {
+    if location.source == HistorySource::Default && shell != Shell::Fish {
         println!(
             "  note: the shell integration passes $HISTFILE; run `rrsreadline doctor --shell {shell} --history-file \"$HISTFILE\"` to check that file"
         );
@@ -369,24 +438,40 @@ fn locale_status(lookup: impl Fn(&str) -> Option<String>) -> LocaleStatus {
 fn print_help() {
     println!(
         "rrsreadline {version}
-Shell history suggestions for Zsh and Bash.
+Shell history suggestions for Zsh, Bash and Fish history files.
 
 {USAGE}
 
 Commands:
   init      Print the integration script; evaluate it from the shell startup file.
-  suggest   Print matching history entries, newest first, one per line. Used by
-            the shell integration on every keystroke. Multi-line history entries
-            are never printed. A missing history file prints nothing.
+  suggest   Print matching history entries: newest first (prefix/contains), or
+            best match first (fuzzy). Used by the shell integration on every
+            keystroke. An empty query or a missing history file prints nothing.
   doctor    Check the configuration, history file and locale.
 
 Options:
-  --shell zsh|bash      History format and default history file (suggest
+  --shell zsh|bash|fish History format and default history file (suggest
                         defaults to zsh; doctor defaults to $SHELL, then zsh).
+                        Fish defaults to $XDG_DATA_HOME/fish/fish_history, else
+                        ~/.local/share/fish/fish_history.
   --history-file PATH   History file to read, normally the shell's $HISTFILE.
                         An empty value is ignored. `history_file` in the
                         configuration file takes precedence.
+  --null                (suggest) End each record with a NUL byte instead of a
+                        newline and include multi-line entries (with real
+                        newlines).
+  --display-width N     (suggest) N >= 1. Each record becomes COMMAND, a 0x1F
+                        (unit separator) byte, then DISPLAY: the command on
+                        one terminal-safe line of at most N columns. Newline
+                        -> ` ↵ `, tab -> one space, other control characters
+                        (C0, DEL, C1) -> `?`; if longer than N columns it is
+                        cut and ends with `…`. When the locale (LC_ALL,
+                        LC_CTYPE, LANG) is not UTF-8: ` \\n ` and `...`.
   --                    End of options; the remaining arguments form the query.
+
+suggest output: one record per suggestion, terminated by a newline (or NUL with
+--null). COMMAND is the history entry unchanged. Without --null, multi-line
+entries are skipped; entries containing NUL or 0x1F are always skipped.
 
 Configuration file: $XDG_CONFIG_HOME/rrsreadline/config.toml if it exists,
 otherwise ~/.config/rrsreadline/config.toml.",
@@ -407,9 +492,84 @@ mod tests {
             options: Options {
                 shell,
                 history_file: history_file.map(str::to_owned),
+                ..Options::default()
             },
             query: query.to_owned(),
         }
+    }
+
+    fn suggest_v2(null: bool, display_width: Option<usize>, query: &str) -> Command {
+        Command::Suggest {
+            options: Options {
+                shell: Some(Shell::Zsh),
+                history_file: Some("/h".to_owned()),
+                null,
+                display_width,
+            },
+            query: query.to_owned(),
+        }
+    }
+
+    #[test]
+    fn parses_protocol_v2_flags() {
+        let base = ["suggest", "--shell", "zsh", "--history-file", "/h"];
+        let parse = |extra: &[&str]| {
+            let mut all = base.to_vec();
+            all.extend_from_slice(extra);
+            parse_command(&args(&all))
+        };
+        assert_eq!(
+            parse(&["--null", "--", "git"]),
+            Ok(suggest_v2(true, None, "git"))
+        );
+        assert_eq!(
+            parse(&["--display-width", "40", "--", "git"]),
+            Ok(suggest_v2(false, Some(40), "git"))
+        );
+        assert_eq!(
+            parse(&["--display-width=1", "--null", "--", "git", "st"]),
+            Ok(suggest_v2(true, Some(1), "git st"))
+        );
+        assert_eq!(
+            parse(&["--", "--null", "x"]),
+            Ok(suggest_v2(false, None, "--null x"))
+        );
+        // Flags in any order, before the query.
+        assert_eq!(
+            parse_command(&args(&[
+                "suggest",
+                "--null",
+                "--history-file",
+                "/h",
+                "--display-width",
+                "7",
+                "--shell",
+                "zsh",
+                "git"
+            ])),
+            Ok(suggest_v2(true, Some(7), "git"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_protocol_v2_flags() {
+        for width in ["0", "-1", "x", "", "1.5", "+3", " 3"] {
+            let error =
+                parse_command(&args(&["suggest", "--display-width", width, "git"])).unwrap_err();
+            assert!(error.contains("--display-width"), "{width:?}: {error}");
+        }
+        assert!(
+            parse_command(&args(&["suggest", "--display-width"]))
+                .unwrap_err()
+                .contains("requires a value")
+        );
+        assert!(
+            parse_command(&args(&["suggest", "--null=1", "git"]))
+                .unwrap_err()
+                .contains("does not take a value")
+        );
+        assert!(parse_command(&args(&["doctor", "--null"])).is_err());
+        assert!(parse_command(&args(&["doctor", "--display-width", "3"])).is_err());
     }
 
     #[test]
@@ -487,9 +647,13 @@ mod tests {
     #[test]
     fn rejects_unknown_shells_and_missing_values() {
         assert!(
-            parse_command(&args(&["suggest", "--shell", "fish", "git"]))
+            parse_command(&args(&["suggest", "--shell", "tcsh", "git"]))
                 .unwrap_err()
-                .contains("unsupported shell `fish`")
+                .contains("unsupported shell `tcsh`")
+        );
+        assert_eq!(
+            parse_command(&args(&["suggest", "--shell", "fish", "git"])),
+            Ok(suggest(Some(Shell::Fish), None, "git"))
         );
         assert!(
             parse_command(&args(&["suggest", "--shell"]))
@@ -515,6 +679,7 @@ mod tests {
             Ok(Command::Doctor(Options {
                 shell: Some(Shell::Bash),
                 history_file: Some("~/h".to_owned()),
+                ..Options::default()
             }))
         );
         assert_eq!(
