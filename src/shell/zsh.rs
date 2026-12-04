@@ -2,7 +2,11 @@
 //!
 //! The script renders the suggestion list in `POSTDISPLAY` from a
 //! `zle-line-pre-redraw` hook and binds its own widgets to Up/Down, Enter,
-//! Tab, Escape and F2. It never redefines standard widgets: hooks are
+//! Tab, Escape and F2. Suggestions come from `rrsreadline suggest --null
+//! --display-width N` (protocol v2): each row shows the one-line rendering,
+//! truncated to the terminal width, and accepting inserts the real command,
+//! which may span several lines. The list is limited to the rows below the
+//! prompt and scrolls with the highlight. It never redefines standard widgets: hooks are
 //! registered with `add-zle-hook-widget` so other plugins keep theirs, and
 //! keys fall back to whatever widget they were bound to before.
 
@@ -29,10 +33,15 @@ typeset -g _RRSREADLINE_SUPPRESSED_BUFFER=""
 # Whether POSTDISPLAY currently shows the list, and what was rendered.
 typeset -gi _RRSREADLINE_VISIBLE=0
 typeset -g _RRSREADLINE_RENDERED=""
-# Suggestions for _RRSREADLINE_CACHE_QUERY; refreshed once per prompt.
+# Suggestions for _RRSREADLINE_CACHE_QUERY rendered for
+# _RRSREADLINE_CACHE_WIDTH columns; refreshed once per prompt.
 typeset -gi _RRSREADLINE_CACHE_VALID=0
 typeset -g _RRSREADLINE_CACHE_QUERY=""
-typeset -ga _RRSREADLINE_SUGGESTIONS
+typeset -gi _RRSREADLINE_CACHE_WIDTH=0
+# Commands to insert and their one-line renderings for the list.
+typeset -ga _RRSREADLINE_SUGGESTIONS _RRSREADLINE_DISPLAYS
+# First item shown when the list has more items than rows below the prompt.
+typeset -gi _RRSREADLINE_OFFSET=0
 # Widgets the keys were bound to before, keyed by "keymap:keys".
 (( ${+_RRSREADLINE_FALLBACK} )) || typeset -gA _RRSREADLINE_FALLBACK
 
@@ -43,6 +52,7 @@ _rrsreadline_clear() {
     _RRSREADLINE_RENDERED=""
     _RRSREADLINE_VISIBLE=0
     _RRSREADLINE_SELECTED=-1
+    _RRSREADLINE_OFFSET=0
 }
 
 # Keeps the list hidden until the buffer differs from the current one.
@@ -52,12 +62,32 @@ _rrsreadline_suppress() {
     _rrsreadline_clear
 }
 
+# Sets REPLY to the number of rows below the prompt and the buffer, at least
+# 1. The prompt is measured from PS1 with only its %-escapes expanded (no
+# PROMPT_SUBST), which may overestimate it.
+_rrsreadline_rows_available() {
+    emulate -L zsh
+    local -i lines=${LINES:-0} columns=${COLUMNS:-80} used=0
+    if (( lines <= 0 || columns <= 0 )); then
+        REPLY=1000
+        return
+    fi
+    local zero='%([BSUbfksu]|([FK]|){*})'
+    local text="${(S%)PS1//$~zero/}$BUFFER" line
+    for line in "${(@f)text}"; do
+        (( used += ${(m)#line} / columns + 1 ))
+    done
+    REPLY=$(( lines - used ))
+    (( REPLY >= 1 )) || REPLY=1
+}
+
 _rrsreadline_refresh() {
     emulate -L zsh
     local query="${BUFFER[1,CURSOR]}"
     if [[ "$query" != "$_RRSREADLINE_QUERY" ]]; then
         _RRSREADLINE_QUERY="$query"
         _RRSREADLINE_SELECTED=-1
+        _RRSREADLINE_OFFSET=0
         _RRSREADLINE_HIDDEN=0
     fi
 
@@ -74,11 +104,25 @@ _rrsreadline_refresh() {
         return
     fi
 
-    if (( ! _RRSREADLINE_CACHE_VALID )) || [[ "$query" != "$_RRSREADLINE_CACHE_QUERY" ]]; then
-        local output
-        output="$("$_RRSREADLINE_BIN" suggest --shell zsh --history-file "${HISTFILE-}" -- "$query" 2>/dev/null)"
-        _RRSREADLINE_SUGGESTIONS=(${(f)output})
+    # Room for the marker (2 columns), leaving the last column free so the
+    # terminal never wraps a row.
+    local -i width=$(( ${COLUMNS:-80} - 3 ))
+    (( width >= 1 )) || width=1
+    if (( ! _RRSREADLINE_CACHE_VALID || width != _RRSREADLINE_CACHE_WIDTH )) \
+        || [[ "$query" != "$_RRSREADLINE_CACHE_QUERY" ]]; then
+        local output record
+        output="$("$_RRSREADLINE_BIN" suggest --shell zsh --history-file "${HISTFILE-}" \
+            --null --display-width $width -- "$query" 2>/dev/null)"
+        _RRSREADLINE_SUGGESTIONS=()
+        _RRSREADLINE_DISPLAYS=()
+        # Records end with NUL and are `<command>\x1f<display>`.
+        for record in "${(@ps:\0:)output}"; do
+            [[ -n "$record" ]] || continue
+            _RRSREADLINE_SUGGESTIONS+=("${record%%$'\x1f'*}")
+            _RRSREADLINE_DISPLAYS+=("${record#*$'\x1f'}")
+        done
         _RRSREADLINE_CACHE_QUERY="$query"
+        _RRSREADLINE_CACHE_WIDTH=$width
         _RRSREADLINE_CACHE_VALID=1
     fi
 
@@ -96,12 +140,26 @@ _rrsreadline_refresh() {
         (utf-8|utf8|utf-8@*|utf8@*) marker='❯ ' ;;
     esac
 
+    # Show at most the rows left below the prompt, keeping the highlighted
+    # item in view.
+    local REPLY
+    _rrsreadline_rows_available
+    local -i shown=$(( count < REPLY ? count : REPLY ))
+    if (( _RRSREADLINE_SELECTED >= 0 )); then
+        (( _RRSREADLINE_SELECTED >= _RRSREADLINE_OFFSET )) \
+            || _RRSREADLINE_OFFSET=$_RRSREADLINE_SELECTED
+        (( _RRSREADLINE_SELECTED < _RRSREADLINE_OFFSET + shown )) \
+            || _RRSREADLINE_OFFSET=$(( _RRSREADLINE_SELECTED - shown + 1 ))
+    fi
+    (( _RRSREADLINE_OFFSET <= count - shown )) || _RRSREADLINE_OFFSET=$(( count - shown ))
+    (( _RRSREADLINE_OFFSET >= 0 )) || _RRSREADLINE_OFFSET=0
+
     local i lines=""
-    for (( i = 1; i <= count; i++ )); do
+    for (( i = _RRSREADLINE_OFFSET + 1; i <= _RRSREADLINE_OFFSET + shown; i++ )); do
         if (( i - 1 == _RRSREADLINE_SELECTED )); then
-            lines+=$'\n'"$marker${_RRSREADLINE_SUGGESTIONS[i]}"
+            lines+=$'\n'"$marker${_RRSREADLINE_DISPLAYS[i]}"
         else
-            lines+=$'\n'"  ${_RRSREADLINE_SUGGESTIONS[i]}"
+            lines+=$'\n'"  ${_RRSREADLINE_DISPLAYS[i]}"
         fi
     done
     POSTDISPLAY="$lines"
@@ -377,11 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn generated_script_passes_histfile_and_ends_options() {
+    fn generated_script_uses_protocol_v2_and_ends_options() {
         let script = generate();
-        assert!(
-            script.contains("suggest --shell zsh --history-file \"${HISTFILE-}\" -- \"$query\"")
-        );
+        assert!(script.contains("suggest --shell zsh --history-file \"${HISTFILE-}\""));
+        assert!(script.contains("--null --display-width $width -- \"$query\""));
+        assert!(script.contains("${(@ps:\\0:)output}"));
+        assert!(script.contains("${record%%$'\\x1f'*}"));
     }
 
     #[test]
