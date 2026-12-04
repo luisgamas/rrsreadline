@@ -106,6 +106,7 @@ pub fn describe_keys(bytes: &[u8]) -> Vec<String> {
         (b"\x7f", "Retroceso"),
         (b"\x03", "Ctrl-C"),
         (b"\x07", "Ctrl-G"),
+        (b"\x15", "Ctrl-U"),
         (b"\x04", "Ctrl-D"),
     ];
     let mut tokens = Vec::new();
@@ -374,6 +375,14 @@ table.summary { width: 100%; border-collapse: collapse; background: #fff; border
 .summary th, .summary td { padding: 8px 12px; border-bottom: 1px solid #d8dee4; text-align: left; vertical-align: top; }
 .summary th { background: #eef1f4; font-weight: 600; }
 .summary td.state { white-space: nowrap; }
+.summary tr.group th { background: #ddf4ff; color: #0550ae; font-size: 14px; }
+.summary tr.group th span { font-weight: normal; color: var(--muted); margin-left: 8px; font-size: 13px; }
+aside.try { background: #fff; border: 1px solid #d0d7de; border-left: 4px solid #0969da; border-radius: 8px; padding: 12px 18px; margin: 0 0 24px; }
+aside.try h2 { font-size: 17px; margin: 0 0 6px; }
+aside.try p { margin: 0 0 8px; }
+aside.try dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
+aside.try dt { margin: 0; }
+aside.try dd { margin: 0; color: #57606a; }
 .summary a { color: #0969da; text-decoration: none; }
 section.scenario { background: #fff; border: 1px solid #d0d7de; border-radius: 10px; padding: 18px 20px; margin: 0 0 24px; }
 .shell { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 10px; background: #ddf4ff; color: #0550ae; }
@@ -401,6 +410,33 @@ figcaption { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; marg
 footer { color: var(--muted); font-size: 13px; margin-top: 32px; }
 "#;
 
+/// The outcomes grouped by [`crate::model::Shell::group`], in order of first
+/// appearance.
+fn groups<'o, 'a>(outcomes: &'o [Outcome<'a>]) -> Vec<(&'static str, Vec<&'o Outcome<'a>>)> {
+    let mut groups: Vec<(&'static str, Vec<&Outcome<'_>>)> = Vec::new();
+    for outcome in outcomes {
+        let group = outcome.scenario.shell.group();
+        match groups.iter_mut().find(|(name, _)| *name == group) {
+            Some((_, members)) => members.push(outcome),
+            None => groups.push((group, vec![outcome])),
+        }
+    }
+    groups
+}
+
+/// The "try it yourself" box: the commands of `scripts/try.sh`.
+const TRY_IT: &str = "<aside class=\"try\"><h2>Cómo probarlo tú mismo</h2>\
+<p>Desde una copia del repositorio, <code>scripts/try.sh</code> abre una shell aislada \
+(<code>HOME</code> temporal, sin tocar tus archivos de inicio, tu historial real ni el binario \
+instalado) que se borra al salir:</p><dl>\
+<dt><code>scripts/try.sh</code></dt><dd>Compila esta copia y la prueba en tu shell con una copia de tu historial.</dd>\
+<dt><code>scripts/try.sh --version v0.1.6</code></dt><dd>La misma prueba con la versión anterior (descargada y verificada con SHA-256), para comparar.</dd>\
+<dt><code>scripts/try.sh --shell bash</code> · <code>scripts/try.sh --shell fish</code></dt><dd>Elige la shell (Bash 4.4+ y fish 4.0+; por defecto, tu shell de inicio).</dd>\
+<dt><code>scripts/try.sh --history demo</code></dt><dd>Usa un historial de demostración: comandos largos, acentos, CJK y un bucle de varias líneas.</dd>\
+<dt><code>scripts/try.sh --install</code> · <code>scripts/try.sh --restore</code></dt><dd>Sustituye <code>~/.local/bin/rrsreadline</code> por esta versión (guardando una copia) y la restaura.</dd>\
+<dt><code>scripts/showcase.sh --open</code></dt><dd>Vuelve a generar este informe.</dd>\
+</dl></aside>";
+
 pub fn html(outcomes: &[Outcome<'_>], labels: &Labels, generated: &str) -> String {
     let mut html = String::new();
     let _ = write!(
@@ -418,25 +454,38 @@ pub fn html(outcomes: &[Outcome<'_>], labels: &Labels, generated: &str) -> Strin
         escape(&labels.after),
         escape(generated),
     );
+    html.push_str(TRY_IT);
     html.push_str(
-        "<table class=\"summary\" id=\"resumen\"><thead><tr><th>Mejora</th><th>Shell</th><th>Antes</th>\
-         <th>Después</th><th>Estado</th></tr></thead><tbody>",
+        "<table class=\"summary\" id=\"resumen\"><thead><tr><th>Mejora</th><th>Antes</th>\
+         <th>Después</th><th>Estado</th></tr></thead>",
     );
-    for outcome in outcomes {
-        let scenario = outcome.scenario;
+    for (group, members) in groups(outcomes) {
+        let verified = members
+            .iter()
+            .filter(|outcome| outcome.verdict.is_success())
+            .count();
         let _ = write!(
             html,
-            "<tr><td><a href=\"#{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td class=\"state\">{} {}</td></tr>",
-            scenario.id,
-            inline(scenario.title),
-            scenario.shell.label(),
-            inline(scenario.before_summary),
-            inline(scenario.after_summary),
-            outcome.verdict.emoji(),
-            escape(&outcome.verdict.text()),
+            "<tbody><tr class=\"group\"><th colspan=\"4\">{} <span>{verified}/{} verificados</span></th></tr>",
+            escape(group),
+            members.len(),
         );
+        for outcome in members {
+            let scenario = outcome.scenario;
+            let _ = write!(
+                html,
+                "<tr><td><a href=\"#{}\">{}</a></td><td>{}</td><td>{}</td><td class=\"state\">{} {}</td></tr>",
+                scenario.id,
+                inline(scenario.title),
+                inline(scenario.before_summary),
+                inline(scenario.after_summary),
+                outcome.verdict.emoji(),
+                escape(&outcome.verdict.text()),
+            );
+        }
+        html.push_str("</tbody>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</table>");
 
     for outcome in outcomes {
         let scenario = outcome.scenario;
@@ -473,11 +522,25 @@ pub fn html(outcomes: &[Outcome<'_>], labels: &Labels, generated: &str) -> Strin
         if !extra.is_empty() {
             let _ = write!(fixture, " · <code>{}</code>", escape(&extra.join("; ")));
         }
-        let _ = write!(
-            fixture,
-            "</summary><pre>{}</pre>",
-            escape(&show_bytes(&scenario.history))
-        );
+        match scenario.generated_history {
+            Some((description, _)) => {
+                let _ = write!(fixture, "</summary><p>{}</p>", inline(description));
+            }
+            None => {
+                let _ = write!(
+                    fixture,
+                    "</summary><pre>{}</pre>",
+                    escape(&show_bytes(&scenario.history))
+                );
+            }
+        }
+        if !scenario.prelude.is_empty() {
+            let _ = write!(
+                fixture,
+                "<p>Antes de cargar la integración:</p><pre>{}</pre>",
+                escape(scenario.prelude.trim())
+            );
+        }
         if let Some(config) = scenario.config {
             let _ = write!(
                 fixture,
@@ -495,18 +558,25 @@ pub fn html(outcomes: &[Outcome<'_>], labels: &Labels, generated: &str) -> Strin
                 index + 1,
                 inline(&step.caption)
             );
-            let keys = match &step.action {
-                crate::model::Action::Keys(bytes) => describe_keys(bytes)
-                    .iter()
-                    .map(|key| format!("<kbd>{}</kbd>", escape(key)))
-                    .collect::<String>(),
-                crate::model::Action::Run(args) => {
-                    format!("<kbd>rrsreadline {}</kbd>", escape(&args.join(" ")))
+            let (what, keys) = match &step.action {
+                crate::model::Action::Keys(bytes) => (
+                    "Teclas",
+                    describe_keys(bytes)
+                        .iter()
+                        .map(|key| format!("<kbd>{}</kbd>", escape(key)))
+                        .collect::<String>(),
+                ),
+                crate::model::Action::Run(args) => (
+                    "Comando",
+                    format!("<kbd>rrsreadline {}</kbd>", escape(&args.join(" "))),
+                ),
+                crate::model::Action::Sh(line) => {
+                    ("Comando", format!("<kbd>{}</kbd>", escape(line)))
                 }
             };
             let _ = write!(
                 html,
-                "<p class=\"keys\">Teclas: {keys}</p><div class=\"pair\">"
+                "<p class=\"keys\">{what}: {keys}</p><div class=\"pair\">"
             );
             let expect = step.expect.as_ref().map(|check| check.description.as_str());
             // Both panels show the same number of rows: what either needs,
@@ -554,23 +624,27 @@ fn md(text: &str) -> String {
 pub fn markdown(outcomes: &[Outcome<'_>], labels: &Labels, generated: &str) -> String {
     let mut text = format!(
         "# rrsreadline: antes y después\n\nAntes: `{}` · Después: `{}` · Generado el {}\n\n\
-         Detalle con capturas de pantalla: [index.html](index.html)\n\n\
-         | Mejora | Shell | Antes | Después | Estado |\n| --- | --- | --- | --- | --- |\n",
+         Detalle con capturas de pantalla: [index.html](index.html)\n",
         labels.before, labels.after, generated
     );
-    for outcome in outcomes {
-        let scenario = outcome.scenario;
-        let _ = writeln!(
+    for (group, members) in groups(outcomes) {
+        let _ = write!(
             text,
-            "| [{}](index.html#{}) | {} | {} | {} | {} {} |",
-            md(scenario.title),
-            scenario.id,
-            scenario.shell.label(),
-            md(scenario.before_summary),
-            md(scenario.after_summary),
-            outcome.verdict.emoji(),
-            md(&outcome.verdict.text()),
+            "\n## {group}\n\n| Mejora | Antes | Después | Estado |\n| --- | --- | --- | --- |\n"
         );
+        for outcome in members {
+            let scenario = outcome.scenario;
+            let _ = writeln!(
+                text,
+                "| [{}](index.html#{}) | {} | {} | {} {} |",
+                md(scenario.title),
+                scenario.id,
+                md(scenario.before_summary),
+                md(scenario.after_summary),
+                outcome.verdict.emoji(),
+                md(&outcome.verdict.text()),
+            );
+        }
     }
     text
 }

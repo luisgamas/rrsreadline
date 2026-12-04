@@ -50,13 +50,14 @@ mod app {
     use crate::scenarios;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const USAGE: &str = "\
 Usage: showcase --before BIN --after BIN [--out DIR] [--before-label TEXT]
                 [--after-label TEXT] [--only ID[,ID...]] [--strict] [--list]
 
-Environment: RRSREADLINE_SHOWCASE_BASH selects the Bash (4.4+) to use.";
+Environment: RRSREADLINE_SHOWCASE_BASH selects the Bash (4.4+) and
+RRSREADLINE_SHOWCASE_FISH the fish (4.0+) to use.";
 
     struct Args {
         before: PathBuf,
@@ -181,12 +182,16 @@ Environment: RRSREADLINE_SHOWCASE_BASH selects the Bash (4.4+) to use.";
         let programs = Programs {
             zsh: find_program("zsh", |_| true),
             bash: find_bash(),
+            fish: find_fish(),
         };
         if programs.zsh.is_none() {
             eprintln!("showcase: zsh was not found; Zsh scenarios are skipped");
         }
         if programs.bash.is_none() {
             eprintln!("showcase: no Bash 4.4+ found; Bash scenarios are skipped");
+        }
+        if programs.fish.is_none() {
+            eprintln!("showcase: no fish 4.0+ found; Fish scenarios are skipped");
         }
 
         let selected: Vec<_> = all
@@ -197,10 +202,17 @@ Environment: RRSREADLINE_SHOWCASE_BASH selects the Bash (4.4+) to use.";
         let mut outcomes = Vec::new();
         for (index, scenario) in selected.into_iter().enumerate() {
             eprint!("[{}/{total}] {} ... ", index + 1, scenario.id);
-            let before_captures = engine::run(scenario, &before, Side::Before, &programs);
-            let after_captures = engine::run(scenario, &after, Side::After, &programs);
+            let started = Instant::now();
+            let mut before_captures = engine::run(scenario, &before, Side::Before, &programs);
+            let mut after_captures = engine::run(scenario, &after, Side::After, &programs);
+            engine::apply_versus(scenario, &mut before_captures, &mut after_captures);
             let verdict = report::verdict(scenario, &before_captures, &after_captures);
-            eprintln!("{} {}", verdict.emoji(), verdict.text());
+            eprintln!(
+                "{} {} ({:.1} s)",
+                verdict.emoji(),
+                verdict.text(),
+                started.elapsed().as_secs_f64()
+            );
             outcomes.push(Outcome {
                 scenario,
                 before: before_captures,
@@ -304,6 +316,33 @@ Environment: RRSREADLINE_SHOWCASE_BASH selects the Bash (4.4+) to use.";
                 .into_iter()
                 .map(PathBuf::from)
                 .find(|bash| is_executable(bash) && bash_is_recent(bash))
+        })
+    }
+
+    /// Whether `fish --version` (`fish, version 4.9.3`) is 4.0 or newer,
+    /// which the Fish adapter requires.
+    fn fish_is_recent(fish: &Path) -> bool {
+        engine::run_with_timeout(Command::new(fish).arg("--version"), Duration::from_secs(5))
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|text| {
+                let version = text.trim().rsplit(' ').next()?.to_owned();
+                version.split('.').next()?.parse::<u32>().ok()
+            })
+            .is_some_and(|major| major >= 4)
+    }
+
+    /// `RRSREADLINE_SHOWCASE_FISH`, then the first fish 4.0+ on `PATH`, then
+    /// the usual Homebrew locations.
+    fn find_fish() -> Option<PathBuf> {
+        if let Some(fish) = std::env::var_os("RRSREADLINE_SHOWCASE_FISH") {
+            let fish = PathBuf::from(fish);
+            return fish_is_recent(&fish).then_some(fish);
+        }
+        find_program("fish", fish_is_recent).or_else(|| {
+            ["/opt/homebrew/bin/fish", "/usr/local/bin/fish"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|fish| is_executable(fish) && fish_is_recent(fish))
         })
     }
 
