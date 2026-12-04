@@ -486,7 +486,12 @@ write_demo_history() {
                 die 'could not write the demo Zsh history'
             ;;
         bash)
-            demo_entries | sed 's/\\n/; /g; s/do; /do /' >"$destination"
+            # Timestamped, as Bash writes it with HISTTIMEFORMAT and
+            # `shopt -s cmdhist lithist`: an entry spans every line up to the
+            # next `#<seconds>` line, so the loop stays one multi-line entry.
+            demo_entries | awk '
+                { gsub(/\\n/, "\n"); printf "#%d\n%s\n", 1700000000 + NR, $0 }
+            ' >"$destination"
             ;;
         fish)
             # Fish's own format, which keeps `\n` escapes for multi-line
@@ -611,6 +616,9 @@ EOF
         fi
         [ -n "$bash_bin" ] || die 'Bash 4.4 or newer is required (on macOS: brew install bash)'
         prepare_history "${RRSREADLINE_TRY_HISTFILE:-$home_dir/.bash_history}" "$sandbox/home/.bash_history"
+        if [ "$history_mode" = demo ]; then
+            export RRSREADLINE_TRY_DEMO=1
+        fi
         generate_init bash "$sandbox/init.bash" || die "$(cat "$sandbox/init.err")"
         if [ -f "$home_dir/.bashrc" ]; then
             strip_rc "$home_dir/.bashrc" "$sandbox/user.bashrc"
@@ -634,6 +642,12 @@ elif [ -r "$RRSREADLINE_TRY_SANDBOX/user.bashrc" ]; then
     . "$RRSREADLINE_TRY_SANDBOX/user.bashrc"
 fi
 HISTFILE="$RRSREADLINE_TRY_SANDBOX/home/.bash_history"
+if [ -n "${RRSREADLINE_TRY_DEMO-}" ]; then
+    # The demo history is timestamped and keeps multi-line commands whole;
+    # read (and write) it like that.
+    shopt -s cmdhist lithist
+    HISTTIMEFORMAT=${HISTTIMEFORMAT:-'%F %T  '}
+fi
 export PATH="$RRSREADLINE_TRY_SANDBOX/bin:$PATH"
 . "$RRSREADLINE_TRY_SANDBOX/init.bash"
 [ -n "${RRSREADLINE_TRY_QUIET-}" ] || cat "$RRSREADLINE_TRY_SANDBOX/banner.txt"
