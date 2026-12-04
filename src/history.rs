@@ -4,24 +4,44 @@
 //! line with invalid UTF-8 never prevents the rest of the history from being
 //! used. Entries that are still invalid after the format-specific decoding are
 //! skipped (and counted) instead of being replaced with U+FFFD.
+//!
+//! Two readers share the same format rules:
+//!
+//! - [`History::parse`] / [`load_file`] decode a whole file oldest first. They
+//!   are the reference implementation and are used by `rrsreadline doctor`.
+//! - [`scan_file_newest_first`] reads the file backwards in chunks and hands
+//!   entries to a callback newest first, so `suggest` can stop as soon as it
+//!   has enough suggestions without reading (or allocating) the rest of the
+//!   file. It yields exactly the entries of [`History::parse`], reversed.
 
-use std::fs;
-use std::io;
+use std::borrow::Cow;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 /// Zsh's `Meta` byte: the byte following it is stored XORed with `0x20`.
 const ZSH_META: u8 = 0x83;
 
+/// First chunk read from the end of the file by [`scan_file_newest_first`].
+const INITIAL_CHUNK: usize = 64 * 1024;
+/// Upper bound for the (doubling) chunk size.
+const MAX_CHUNK: usize = 4 * 1024 * 1024;
+
 /// On-disk layout of a shell history file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryFormat {
-    /// Zsh `$HISTFILE`: metafied bytes, optional `EXTENDED_HISTORY` prefixes
+    /// Zsh `$HISTFILE`: metafied lines, optional `EXTENDED_HISTORY` prefixes
     /// (`: <start>:<duration>;command`) and multi-line commands stored with a
     /// trailing backslash on every line but the last.
     Zsh,
     /// Bash `$HISTFILE`: one command per line, optionally preceded by
     /// `HISTTIMEFORMAT` timestamp comments (`#1710000000`).
     Bash,
+    /// Fish `fish_history`: YAML-like records `- cmd: <command>` followed by
+    /// indented `when:`/`paths:` fields. In the command, `\n` encodes a
+    /// newline and `\\` a backslash.
+    Fish,
 }
 
 /// Commands loaded from a history file, oldest first.
@@ -42,8 +62,9 @@ impl History {
     /// Parses the raw contents of a history file.
     pub fn parse(bytes: &[u8], format: HistoryFormat) -> Self {
         let raw_entries = match format {
-            HistoryFormat::Zsh => zsh_entries(&unmetafy(bytes)),
+            HistoryFormat::Zsh => zsh_entries(bytes),
             HistoryFormat::Bash => bash_entries(bytes),
+            HistoryFormat::Fish => fish_entries(bytes),
         };
         let mut history = Self::default();
         for raw in raw_entries {
@@ -78,10 +99,343 @@ pub fn load_file(path: &Path, format: HistoryFormat) -> io::Result<History> {
     Ok(History::parse(&bytes, format))
 }
 
+/// Calls `visit` with every entry of the history file, newest first, until it
+/// returns [`ControlFlow::Break`]. Entries are the same as those of
+/// [`History::parse`]: decoded, non-empty and valid UTF-8 (invalid ones are
+/// skipped). The file is read backwards in chunks, so stopping early avoids
+/// reading the older part of the file.
+pub fn scan_file_newest_first(
+    path: &Path,
+    format: HistoryFormat,
+    visit: impl FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    scan_newest_first(&mut file, len, format, INITIAL_CHUNK, visit)
+}
+
+/// Like [`scan_file_newest_first`], over the first `len` bytes of `reader`,
+/// starting with chunks of `chunk` bytes.
+fn scan_newest_first<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+    format: HistoryFormat,
+    chunk: usize,
+    mut visit: impl FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let mut scanner = ReverseScanner::new(format);
+    // `buffer` holds the file bytes starting at offset `base`; only the first
+    // `scanner.remaining` of them have not been consumed yet.
+    let mut buffer = Vec::new();
+    let mut base = len;
+    let mut chunk = chunk.max(1);
+    loop {
+        match scanner.next(&buffer, base == 0) {
+            Scan::Entry(bytes) => {
+                if let Ok(entry) = std::str::from_utf8(bytes)
+                    && !entry.is_empty()
+                    && visit(entry).is_break()
+                {
+                    return Ok(());
+                }
+            }
+            Scan::Done => return Ok(()),
+            // The scanner never needs more bytes at the start of the file.
+            Scan::NeedMore if base == 0 => {
+                unreachable!("reverse scanner asked for more bytes at the start")
+            }
+            Scan::NeedMore => {
+                let size = usize::try_from(base).map_or(chunk, |base| base.min(chunk));
+                let start = base - size as u64;
+                let keep = scanner.remaining;
+                let mut next = vec![0; size];
+                reader.seek(SeekFrom::Start(start))?;
+                reader.read_exact(&mut next)?;
+                next.extend_from_slice(&buffer[..keep]);
+                buffer = next;
+                base = start;
+                scanner.remaining += size;
+                chunk = (chunk * 2).min(MAX_CHUNK);
+            }
+        }
+    }
+}
+
+/// Result of one [`ReverseScanner::next`] call.
+enum Scan<'a> {
+    /// The next entry (newest first), still to be validated as UTF-8.
+    Entry(&'a [u8]),
+    /// The unconsumed bytes do not hold a complete entry: prepend more of the
+    /// file and call again.
+    NeedMore,
+    /// Every entry has been returned.
+    Done,
+}
+
+/// Incremental newest-first parser over a window of the file that ends where
+/// the previously returned entry started.
+struct ReverseScanner {
+    format: HistoryFormat,
+    /// Length of the unconsumed prefix of the window.
+    remaining: usize,
+    /// Whether the final newline of the file has been handled.
+    started: bool,
+    /// Whether the unconsumed bytes still hold a (possibly empty) line.
+    has_line: bool,
+    /// Decoded bytes of the current entry when it cannot be borrowed.
+    scratch: Vec<u8>,
+    /// Start offsets of the lines of the current Zsh entry, newest first.
+    starts: Vec<usize>,
+}
+
+impl ReverseScanner {
+    fn new(format: HistoryFormat) -> Self {
+        Self {
+            format,
+            remaining: 0,
+            started: false,
+            has_line: false,
+            scratch: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    /// `window` holds the file bytes from some offset onwards and `at_start`
+    /// says whether that offset is the start of the file.
+    fn next<'a>(&'a mut self, window: &'a [u8], at_start: bool) -> Scan<'a> {
+        if !self.started {
+            if window.is_empty() && !at_start {
+                return Scan::NeedMore;
+            }
+            // Like the forward reader, ignore one final newline.
+            self.remaining = window.strip_suffix(b"\n").unwrap_or(window).len();
+            self.started = true;
+            self.has_line = !(self.remaining == 0 && at_start);
+        }
+        loop {
+            if !self.has_line {
+                return Scan::Done;
+            }
+            let window = &window[..self.remaining];
+            let Some(Line {
+                start,
+                separator,
+                has_meta,
+            }) = last_line(window, at_start)
+            else {
+                return Scan::NeedMore;
+            };
+            match self.format {
+                HistoryFormat::Zsh => {
+                    return self.zsh_entry(window, at_start, start, separator, has_meta);
+                }
+                HistoryFormat::Bash => {
+                    self.consume(separator);
+                    let line = &window[start..];
+                    if !is_bash_timestamp(line) {
+                        return Scan::Entry(line);
+                    }
+                }
+                HistoryFormat::Fish => {
+                    self.consume(separator);
+                    match fish_command(&window[start..]) {
+                        Some(Cow::Borrowed(command)) => return Scan::Entry(command),
+                        Some(Cow::Owned(command)) => {
+                            self.scratch = command;
+                            return Scan::Entry(&self.scratch);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks everything from the line before `separator` onwards as consumed.
+    fn consume(&mut self, separator: Option<usize>) {
+        self.remaining = separator.unwrap_or(0);
+        self.has_line = separator.is_some();
+    }
+
+    /// Returns the Zsh entry whose last line starts at `start`, joining the
+    /// preceding lines that end with a backslash.
+    fn zsh_entry<'a>(
+        &'a mut self,
+        window: &'a [u8],
+        at_start: bool,
+        start: usize,
+        separator: Option<usize>,
+        has_meta: bool,
+    ) -> Scan<'a> {
+        self.starts.clear();
+        self.starts.push(start);
+        let mut first_separator = separator;
+        while let Some(end) = first_separator {
+            match ends_with_backslash(window, end, at_start) {
+                None => return Scan::NeedMore,
+                Some(false) => break,
+                Some(true) => {}
+            }
+            let Some(line) = last_line(&window[..end], at_start) else {
+                return Scan::NeedMore;
+            };
+            self.starts.push(line.start);
+            first_separator = line.separator;
+        }
+        self.consume(first_separator);
+
+        let last = &window[start..];
+        if self.starts.len() == 1 && !has_meta && last.last() != Some(&b'\\') {
+            return Scan::Entry(strip_zsh_extended_prefix(last));
+        }
+        self.scratch.clear();
+        for (index, &start) in self.starts.iter().enumerate().rev() {
+            // Lines are stored newest first; each ends at the separator
+            // before the next (newer) line, the newest at the window end.
+            let end = match index {
+                0 => window.len(),
+                _ => self.starts[index - 1] - 1,
+            };
+            let line = &window[start..end];
+            unmetafy_into(line, &mut self.scratch);
+            if index > 0 {
+                // The decoded line ends with the continuation backslash.
+                self.scratch.pop();
+                self.scratch.push(b'\n');
+            } else if decoded_last_byte(line) == Some(b'\\') {
+                // The file ended in the middle of a multi-line command.
+                self.scratch.pop();
+            }
+        }
+        Scan::Entry(strip_zsh_extended_prefix(&self.scratch))
+    }
+}
+
+/// Number of consecutive `Meta` bytes immediately before `index`.
+fn meta_run_before(bytes: &[u8], index: usize) -> usize {
+    bytes[..index]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == ZSH_META)
+        .count()
+}
+
+/// The last line of a window.
+struct Line {
+    start: usize,
+    /// The newline separating it from the previous line; `None` when it is
+    /// the first line of the file.
+    separator: Option<usize>,
+    /// Whether the line contains a Zsh `Meta` byte.
+    has_meta: bool,
+}
+
+/// Finds the last line of `window`. Returns `None` when more bytes are
+/// needed.
+fn last_line(window: &[u8], at_start: bool) -> Option<Line> {
+    let (newline, has_meta) = last_newline(window);
+    match newline {
+        Some(newline) => Some(Line {
+            start: newline + 1,
+            separator: Some(newline),
+            has_meta,
+        }),
+        None => at_start.then_some(Line {
+            start: 0,
+            separator: None,
+            has_meta,
+        }),
+    }
+}
+
+/// Index of the last `\n` in `bytes`, and whether a `Meta` byte follows it,
+/// testing eight bytes at a time.
+fn last_newline(bytes: &[u8]) -> (Option<usize>, bool) {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    const NEWLINES: u64 = u64::from_ne_bytes([b'\n'; 8]);
+    const METAS: u64 = u64::from_ne_bytes([ZSH_META; 8]);
+    // Non-zero exactly when some byte of `word` is zero.
+    let has_zero_byte = |word: u64| word.wrapping_sub(ONES) & !word & HIGHS != 0;
+    let mut has_meta = false;
+    let mut end = bytes.len();
+    while end >= 8 {
+        let start = end - 8;
+        let word = u64::from_ne_bytes(bytes[start..end].try_into().expect("8 bytes"));
+        if has_zero_byte(word ^ NEWLINES) {
+            break;
+        }
+        has_meta |= has_zero_byte(word ^ METAS);
+        end = start;
+    }
+    for index in (0..end).rev() {
+        match bytes[index] {
+            b'\n' => return (Some(index), has_meta),
+            ZSH_META => has_meta = true,
+            _ => {}
+        }
+    }
+    (None, has_meta)
+}
+
+/// Whether the Zsh line ending at the newline `end` ends with a backslash
+/// once unmetafied (see [`decoded_last_byte`]). Returns `None` when more
+/// bytes are needed to decide.
+///
+/// Only the end of the line is inspected: a run of `Meta` bytes always starts
+/// at a pair boundary, because any other byte (including the newline before
+/// the line) ends a pair, so its parity tells how the bytes after it decode.
+fn ends_with_backslash(window: &[u8], end: usize, at_start: bool) -> Option<bool> {
+    let run = meta_run_before(window, end);
+    if run == end && !at_start {
+        return None;
+    }
+    if run > 0 && (run.is_multiple_of(2) || run >= 3) {
+        // Ends with a `Meta` pair, which never decodes to a backslash.
+        return Some(false);
+    }
+    // Skip a lone trailing `Meta`, which is dropped.
+    let end = end - run;
+    let Some(last) = end.checked_sub(1) else {
+        return Some(false);
+    };
+    let byte = window[last];
+    if byte != b'\\' && byte != b'\\' ^ 0x20 {
+        // Includes the newline before an empty line.
+        return Some(false);
+    }
+    let run = meta_run_before(window, last);
+    if run == last && !at_start {
+        return None;
+    }
+    Some((byte == b'\\') == (run.is_multiple_of(2)))
+}
+
+/// The last byte of the unmetafied form of `line`.
+fn decoded_last_byte(line: &[u8]) -> Option<u8> {
+    let (&last, rest) = line.split_last()?;
+    let run = meta_run_before(line, rest.len());
+    if last != ZSH_META {
+        return Some(if run % 2 == 1 { last ^ 0x20 } else { last });
+    }
+    let total = run + 1;
+    if total.is_multiple_of(2) || total >= 3 {
+        Some(ZSH_META ^ 0x20)
+    } else {
+        // A lone trailing `Meta` is dropped.
+        decoded_last_byte(rest)
+    }
+}
+
 /// Reverses Zsh's metafication: `Meta` followed by `b` encodes `b ^ 0x20`.
 /// A trailing lone `Meta` byte is dropped.
 pub fn unmetafy(bytes: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(bytes.len());
+    unmetafy_into(bytes, &mut output);
+    output
+}
+
+fn unmetafy_into(bytes: &[u8], output: &mut Vec<u8>) {
     let mut iter = bytes.iter();
     while let Some(&byte) = iter.next() {
         if byte == ZSH_META {
@@ -92,7 +446,6 @@ pub fn unmetafy(bytes: &[u8]) -> Vec<u8> {
             output.push(byte);
         }
     }
-    output
 }
 
 fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -102,9 +455,10 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(move |_| !bytes.is_empty())
 }
 
-/// Splits unmetafied Zsh history into raw entries, joining continuation lines
-/// (a trailing backslash means "the command continues on the next line") the
-/// same way Zsh's `readhistline` does.
+/// Splits Zsh history into raw entries. Like Zsh's `readhistline`, lines are
+/// split at every newline byte of the file; each line is then unmetafied (a
+/// lone `Meta` at its end is dropped) and continuation lines (a trailing
+/// backslash means "the command continues on the next line") are joined.
 fn zsh_entries(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut entries = Vec::new();
     let mut current: Vec<u8> = Vec::new();
@@ -113,7 +467,7 @@ fn zsh_entries(bytes: &[u8]) -> Vec<Vec<u8>> {
         if !continuing {
             current.clear();
         }
-        current.extend_from_slice(line);
+        unmetafy_into(line, &mut current);
         if current.last() == Some(&b'\\') {
             current.pop();
             current.push(b'\n');
@@ -171,6 +525,51 @@ fn is_bash_timestamp(line: &[u8]) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
 }
 
+/// Extracts the commands of Fish history. Only `- cmd:` lines start a record;
+/// the indented `when:`/`paths:` fields and any malformed line are ignored.
+fn fish_entries(bytes: &[u8]) -> Vec<Vec<u8>> {
+    lines(bytes)
+        .filter_map(fish_command)
+        .map(Cow::into_owned)
+        .collect()
+}
+
+/// Decodes the command of a `- cmd: <value>` line (the space after the colon
+/// is optional, as in Fish's own reader).
+fn fish_command(line: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let value = line.strip_prefix(b"- cmd:")?;
+    let value = value.strip_prefix(b" ").unwrap_or(value);
+    Some(unescape_fish(value))
+}
+
+/// Reverses Fish's escaping: `\n` is a newline and `\\` a backslash; any
+/// other backslash is kept literally.
+fn unescape_fish(value: &[u8]) -> Cow<'_, [u8]> {
+    if !value.contains(&b'\\') {
+        return Cow::Borrowed(value);
+    }
+    let mut output = Vec::with_capacity(value.len());
+    let mut iter = value.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        if byte != b'\\' {
+            output.push(byte);
+            continue;
+        }
+        match iter.peek() {
+            Some(b'n') => {
+                iter.next();
+                output.push(b'\n');
+            }
+            Some(b'\\') => {
+                iter.next();
+                output.push(b'\\');
+            }
+            _ => output.push(b'\\'),
+        }
+    }
+    Cow::Owned(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +580,39 @@ mod tests {
 
     fn bash(bytes: &[u8]) -> Vec<String> {
         History::parse(bytes, HistoryFormat::Bash).into_entries()
+    }
+
+    fn fish(bytes: &[u8]) -> Vec<String> {
+        History::parse(bytes, HistoryFormat::Fish).into_entries()
+    }
+
+    /// Entries returned by the reverse scanner reading `chunk` bytes at a time.
+    fn reverse(bytes: &[u8], format: HistoryFormat, chunk: usize) -> Vec<String> {
+        let mut entries = Vec::new();
+        scan_newest_first(
+            &mut io::Cursor::new(bytes),
+            bytes.len() as u64,
+            format,
+            chunk,
+            |entry| {
+                entries.push(entry.to_owned());
+                ControlFlow::Continue(())
+            },
+        )
+        .expect("in-memory scan");
+        entries
+    }
+
+    fn assert_reverse_matches_forward(bytes: &[u8], format: HistoryFormat) {
+        let mut forward = History::parse(bytes, format).into_entries();
+        forward.reverse();
+        for chunk in [1, 2, 3, 5, 8, 64, 1 << 20] {
+            assert_eq!(
+                reverse(bytes, format, chunk),
+                forward,
+                "{format:?}, chunk {chunk}, input {bytes:?}"
+            );
+        }
     }
 
     #[test]
@@ -239,6 +671,17 @@ mod tests {
     }
 
     #[test]
+    fn zsh_lines_are_split_before_unmetafying() {
+        // Like Zsh, lines end at newline bytes of the file: `Meta` + `*`
+        // decodes to a newline inside the entry, and a lone `Meta` before a
+        // newline is dropped (it cannot escape the newline).
+        assert_eq!(zsh(b"a\x83*b\nc\x83\nd\n"), vec!["a\nb", "c", "d"]);
+        // `Meta` + `|` decodes to a backslash, which continues the command.
+        assert_eq!(zsh(b"a\x83|\nb\n"), vec!["a\nb"]);
+        assert_eq!(zsh(b"a\\\x83\nb\n"), vec!["a\nb"]);
+    }
+
+    #[test]
     fn skips_bash_timestamp_lines() {
         assert_eq!(
             bash(b"#1710000000\ngit status\n#1710000001\n# a comment\n#\ncargo test\n"),
@@ -255,6 +698,158 @@ mod tests {
     fn handles_empty_files_and_missing_trailing_newline() {
         assert!(zsh(b"").is_empty());
         assert!(bash(b"\n").is_empty());
+        assert!(fish(b"").is_empty());
         assert_eq!(bash(b"ls\n\npwd"), vec!["ls", "pwd"]);
+    }
+
+    #[test]
+    fn parses_fish_history() {
+        let file = b"- cmd: git status\n  when: 1700000000\n- cmd: cd /tmp\n  when: 1700000001\n  paths:\n    - /tmp\n- cmd: echo 'a\\nb' \\\\ c\n  when: 1700000002\n";
+        assert_eq!(
+            fish(file),
+            vec!["git status", "cd /tmp", "echo 'a\nb' \\ c"]
+        );
+    }
+
+    #[test]
+    fn fish_skips_malformed_lines_and_keeps_unknown_escapes() {
+        let file = b"garbage\n- when: 1\n-cmd: nope\n- cmd:tight\n- cmd: \n  when: 2\n- cmd: a\\tb\\\n- cmd: caf\xc3\xa9\n- cmd: bad \xff\n";
+        let history = History::parse(file, HistoryFormat::Fish);
+        assert_eq!(history.entries(), ["tight", "a\\tb\\", "café"]);
+        assert_eq!(history.invalid_entries(), 1);
+    }
+
+    #[test]
+    fn reverse_scan_matches_forward_parse_on_examples() {
+        let examples: [&[u8]; 12] = [
+            b"",
+            b"\n",
+            b"\n\n",
+            b"ls\n\npwd",
+            b": 1710000000:0;for i in 1 2; do\\\n  echo $i\\\ndone\n: 1710000001:0;ls\n",
+            b"ls\necho a\\\n",
+            b"echo a\\\n\nls\n",
+            b"echo \xc4\x83\xa3\nx\x83\n\x83\x83\ny\n",
+            b"a\x83|\nb\n\x83",
+            b"#1710000000\ngit status\n#1\n# c\n",
+            b"- cmd: git status\n  when: 1\n  paths:\n    - /tmp\n- cmd: a\\nb\n",
+            b"bad \xff\nok\n",
+        ];
+        for bytes in examples {
+            for format in [HistoryFormat::Zsh, HistoryFormat::Bash, HistoryFormat::Fish] {
+                assert_reverse_matches_forward(bytes, format);
+            }
+        }
+    }
+
+    /// Small deterministic generator so the property test needs no crate.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    #[test]
+    fn reverse_scan_matches_forward_parse_on_random_histories() {
+        // Bytes that exercise every special case: separators, continuation
+        // backslashes, `Meta` pairs (including `Meta` + `|` = `\` and
+        // `Meta` + `*` = `\n`), extended prefixes, Fish records and escapes,
+        // Bash timestamps and invalid UTF-8.
+        let pieces: [&[u8]; 20] = [
+            b"\n",
+            b"\n",
+            b"\\",
+            b"|",
+            b"*",
+            b"\x83",
+            b"\x83",
+            b"\xa3",
+            b": 17:0;",
+            b"- cmd: ",
+            b"  when: 1",
+            b"#17",
+            b"#",
+            b"\\n",
+            b"git st",
+            b"a",
+            b" ",
+            b"\xc4",
+            b"\xff",
+            b"\xc3\xa9",
+        ];
+        let mut random = XorShift(0x2545_f491_4f6c_dd1d);
+        for _ in 0..3000 {
+            let mut bytes = Vec::new();
+            for _ in 0..random.below(24) {
+                bytes.extend_from_slice(pieces[random.below(pieces.len())]);
+            }
+            for format in [HistoryFormat::Zsh, HistoryFormat::Bash, HistoryFormat::Fish] {
+                assert_reverse_matches_forward(&bytes, format);
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_last_byte_matches_unmetafy() {
+        let mut random = XorShift(0x9e37_79b9_7f4a_7c15);
+        let alphabet = [ZSH_META, b'\\', b'|', b'a', 0xa3];
+        for _ in 0..5000 {
+            let line = (0..random.below(7))
+                .map(|_| alphabet[random.below(alphabet.len())])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                decoded_last_byte(&line),
+                unmetafy(&line).last().copied(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn last_newline_matches_rposition() {
+        let mut random = XorShift(0x1234_5678_9abc_def1);
+        for _ in 0..2000 {
+            let bytes = (0..random.below(40))
+                .map(|_| [b'\n', b'a', 0x8a, 0x0b, 0x09, ZSH_META][random.below(6)])
+                .collect::<Vec<_>>();
+            let newline = bytes.iter().rposition(|&byte| byte == b'\n');
+            let line = &bytes[newline.map_or(0, |newline| newline + 1)..];
+            assert_eq!(
+                last_newline(&bytes),
+                (newline, line.contains(&ZSH_META)),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_stops_when_the_visitor_breaks() {
+        let bytes = b"one\ntwo\nthree\n";
+        let mut seen = Vec::new();
+        scan_newest_first(
+            &mut io::Cursor::new(bytes),
+            bytes.len() as u64,
+            HistoryFormat::Bash,
+            4,
+            |entry| {
+                seen.push(entry.to_owned());
+                if seen.len() == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, ["three", "two"]);
     }
 }
