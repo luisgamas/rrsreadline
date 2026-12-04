@@ -10,8 +10,5 @@ readme = "README.md"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
-[dev-dependencies]
-pretty_assertions = "1"
-
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31.3", features = ["poll", "process", "signal", "term"] }
+nix = { version = "0.32", features = ["poll", "process", "signal", "term"] }
