@@ -173,8 +173,20 @@ plugins (oh-my-zsh, zsh-autosuggestions, prompt themes):
   application cursor mode arrows (`^[[A`/`^[OA`, and terminfo's
   `kcuu1`/`kcud1`). Shift-Tab is bound to `reverse-menu-complete` only when
   it is free.
-- Suggestions are fetched once per query and prompt: moving through the list
-  does not run `rrsreadline` again.
+- Suggestions are fetched once per query, terminal width and prompt: moving
+  through the list does not run `rrsreadline` again. After the terminal is
+  resized, the list is fetched again for the new width on the next key.
+- Each row shows a one-line rendering of the command that never wraps: long
+  commands are cut to the terminal width with `…` (wide CJK characters count
+  as two columns), and multi-line commands (`for … do … done`) are shown with
+  ` ↵ ` between their lines (`...` and ` \n ` when the locale is not UTF-8).
+  Accepting an item always inserts the full command; a multi-line command
+  becomes a multi-line line that Enter runs as usual.
+- The list only uses the rows below the prompt and the line being edited, and
+  scrolls to keep the highlighted item visible. The prompt height is
+  estimated from `PS1` with its `%` escapes expanded; with `PROMPT_SUBST`,
+  unexpanded `$(...)` text counts as if it were printed, so the list may be
+  shorter than it could be in very small terminals.
 - Ctrl-C does not run `zle-line-finish`, so a `TRAPINT` function erases the
   list. An existing `TRAPINT` function keeps running; one defined after the
   integration replaces it, and a `trap '...' INT` string is left untouched.

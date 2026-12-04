@@ -176,8 +176,23 @@ de frameworks y plugins (oh-my-zsh, zsh-autosuggestions, temas de prompt):
   modo normal y en modo de cursor de aplicación (`^[[A`/`^[OA`, y
   `kcuu1`/`kcud1` de terminfo). Shift-Tab se asigna a `reverse-menu-complete`
   solo si está libre.
-- Las sugerencias se piden una vez por consulta y prompt: moverse por la lista
-  no vuelve a ejecutar `rrsreadline`.
+- Las sugerencias se piden una vez por consulta, ancho de la terminal y
+  prompt: moverse por la lista no vuelve a ejecutar `rrsreadline`. Si se
+  cambia el tamaño de la terminal, la lista se vuelve a pedir para el nuevo
+  ancho con la siguiente tecla.
+- Cada fila muestra una representación del comando en una sola línea que
+  nunca se parte: los comandos largos se cortan al ancho de la terminal con
+  `…` (los caracteres anchos de CJK cuentan como dos columnas) y los comandos
+  multilínea (`for … do … done`) se muestran con ` ↵ ` entre sus líneas
+  (`...` y ` \n ` si el locale no es UTF-8). Aceptar un elemento siempre
+  inserta el comando completo; un comando multilínea queda como una línea de
+  varias líneas que Enter ejecuta como siempre.
+- La lista solo usa las filas que quedan debajo del prompt y de la línea que
+  se edita, y se desplaza para que el elemento resaltado siga visible. La
+  altura del prompt se estima a partir de `PS1` con sus secuencias `%`
+  expandidas; con `PROMPT_SUBST`, el texto `$(...)` sin expandir cuenta como
+  si se imprimiera, así que en terminales muy pequeñas la lista puede ser más
+  corta de lo posible.
 - Ctrl-C no ejecuta `zle-line-finish`, así que una función `TRAPINT` borra la
   lista. Una función `TRAPINT` existente se sigue ejecutando; una definida
   después de la integración la reemplaza, y un `trap '...' INT` en forma de

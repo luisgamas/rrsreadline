@@ -386,8 +386,8 @@ fn zsh_does_not_rerun_the_binary_while_the_query_is_unchanged() {
     let typed = calls(&log);
     assert_eq!(
         typed.last().map(String::as_str),
-        Some("suggest --shell zsh --history-file  -- git"),
-        "expected HISTFILE and `--` to be passed, calls: {typed:?}"
+        Some("suggest --shell zsh --history-file  --null --display-width 117 -- git"),
+        "expected HISTFILE, protocol v2 options and `--` to be passed, calls: {typed:?}"
     );
 
     for keys in [DOWN, DOWN, UP, F2, F2, DOWN] {
