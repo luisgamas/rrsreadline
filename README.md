@@ -14,11 +14,9 @@ functional on macOS and Linux and are covered by pseudo-terminal tests in CI.
 Windows is intentionally deferred because PSReadLine already provides this
 experience.
 
-The latest release is v0.1.6. Most of what this README describes (the Fish
-adapter, multi-line suggestions, width-aware truncation, scrolling, fuzzy
-matching, static Linux binaries) is on `main` and listed under "Unreleased" in
-the [changelog](CHANGELOG.md). Until the next release, try it with
-[`scripts/try.sh`](#try-it-without-installing) or build it from source.
+The latest release is v0.2.0: it adds the Fish adapter, multi-line
+suggestions, width-aware truncation, scrolling, fuzzy matching and static Linux
+binaries. See the [changelog](CHANGELOG.md) for everything that changed.
 
 ## Compatibility
 
@@ -48,7 +46,7 @@ scripts/try.sh                              # this checkout, in your login shell
 scripts/try.sh --history demo               # a demo history: long, accented, CJK and multi-line commands
 scripts/try.sh --shell bash --history demo  # Bash 4.4+ (Homebrew Bash is found automatically on macOS)
 scripts/try.sh --shell fish --history demo  # fish 4.0+
-scripts/try.sh --version v0.1.6             # the last release, to compare in another window
+scripts/try.sh --version v0.1.6             # the previous release, to compare in another window
 ```
 
 Releases are downloaded for the host, checked against the release's SHA-256
@@ -390,9 +388,7 @@ list itself:
   `bind` prints with `\u`/`\X` escapes (private-use keys) are not wrapped,
   because fish 4.3 and older read them back as the generic binding.
 
-The Fish adapter is not in a release yet: v0.1.6 has no `init fish`. Until the
-next release, build from source or use `scripts/try.sh --shell fish` (and
-`--install`), then add the line from [Manual setup](#manual-setup).
+The Fish adapter is available from v0.2.0 (v0.1.6 has no `init fish`).
 
 ## Configuration
 

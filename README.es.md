@@ -15,12 +15,10 @@ funcionales en macOS y Linux y tienen pruebas de pseudo-terminal en CI.
 Windows queda deliberadamente pospuesto porque PSReadLine ya ofrece esta
 experiencia.
 
-La última versión publicada es v0.1.6. La mayor parte de lo que describe este
-README (el adaptador de Fish, las sugerencias multilínea, el recorte según el
-ancho, el desplazamiento de la lista, la búsqueda fuzzy y los binarios Linux
-estáticos) está en `main` y aparece en "Unreleased" del
-[registro de cambios](CHANGELOG.md). Hasta la próxima versión, pruébalo con
-[`scripts/try.sh`](#probarlo-sin-instalar) o compílalo desde el código fuente.
+La última versión publicada es v0.2.0: añade el adaptador de Fish, las
+sugerencias multilínea, el recorte según el ancho, el desplazamiento de la
+lista, la búsqueda fuzzy y los binarios Linux estáticos. Consulta el
+[registro de cambios](CHANGELOG.md) para ver todos los cambios.
 
 ## Compatibilidad
 
@@ -50,7 +48,7 @@ scripts/try.sh                              # este checkout, en tu shell de logi
 scripts/try.sh --history demo               # historial de demostración: comandos largos, con acentos, CJK y multilínea
 scripts/try.sh --shell bash --history demo  # Bash 4.4+ (en macOS se usa automáticamente el Bash de Homebrew)
 scripts/try.sh --shell fish --history demo  # fish 4.0+
-scripts/try.sh --version v0.1.6             # la última versión publicada, para comparar en otra ventana
+scripts/try.sh --version v0.1.6             # la versión anterior, para comparar en otra ventana
 ```
 
 Las versiones publicadas se descargan para tu sistema, se verifican con los
@@ -408,10 +406,8 @@ las asignaciones de teclas y dibuja la lista él mismo:
   secuencias `\u`/`\X` (teclas de uso privado) no se envuelven, porque fish
   4.3 y anteriores las vuelven a leer como la asignación genérica.
 
-El adaptador de Fish aún no está en ninguna versión publicada: v0.1.6 no tiene
-`init fish`. Hasta la próxima versión, compílalo desde el código fuente o usa
-`scripts/try.sh --shell fish` (y `--install`), y después añade la línea de
-[Configuración manual](#configuración-manual).
+El adaptador de Fish está disponible desde v0.2.0 (v0.1.6 no tiene
+`init fish`).
 
 ## Configuración
 
