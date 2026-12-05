@@ -618,10 +618,6 @@ que una futura integración propia siga siendo posible.
 
 ## Decisiones pendientes
 
-- **Publicar una versión.** v0.1.6 no tiene `init fish` ni el protocolo v2, y
-  el instalador descarga la última versión publicada. Hasta la próxima, el
-  instalador comprueba que `rrsreadline init <shell>` funcione antes de tocar
-  un archivo de inicio, así que con `--shell fish` solo instala el binario.
 - **Cambios de tamaño.** Ningún adaptador reacciona a `SIGWINCH`: la lista se
   adapta al nuevo ancho con la siguiente tecla. Hacerlo antes exigiría
   redibujar desde una señal sin romper el redibujado del propio shell.

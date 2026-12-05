@@ -96,8 +96,8 @@
 - [x] `scripts/try.sh`: probar una compilación o una versión en un entorno
       aislado, e instalarla o restaurarla.
 - [x] Comparativa antes/después con shells reales (`scripts/showcase.sh`).
-- [ ] Publicar una versión con el protocolo v2 y el adaptador de Fish (el
-      instalador con `--shell fish` lo necesita).
+- [x] Publicar una versión con el protocolo v2 y el adaptador de Fish
+      (v0.2.0).
 
 ## Fase 5 — Otros shells
 
